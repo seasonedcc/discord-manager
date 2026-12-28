@@ -25,9 +25,9 @@ import {
 import { afterEach, db, describe, expect, it } from '~/test/prelude'
 import { waitForTheStoreClockToTick } from '~/test/store-clock'
 import {
+  backfillMissingHistory,
   handleChannelSnapshot,
   handleChannelsHidden,
-  handleChannelsVisible,
   handleGatewayConnected,
   handleGatewayDisconnected,
   handleIncomingMessage,
@@ -172,12 +172,16 @@ function observe(channel: SimulatedChannel) {
   }
 }
 
-async function recorded(handling: Promise<Result<unknown> | undefined>) {
+async function recorded<Recorded>(
+  handling: Promise<Result<Recorded> | undefined>
+) {
   const result = await handling
 
   if (!result?.success) {
     throw new Error('the simulated gateway failed to record an event')
   }
+
+  return result.data
 }
 
 async function missingMessagesOf(channel: SimulatedChannel) {
@@ -361,17 +365,31 @@ async function simulate(seed: number) {
       async () => {
         if (!isDelivered) return
 
-        if (isRevivalReported) {
-          await recorded(handleChannelSnapshot(observe(channel)))
-        }
+        if (isRevivalReported) await update(channel)
 
         for (const message of messages) {
-          await recorded(
+          const { revivedItsThread } = await recorded(
             handleIncomingMessage({ ...message, channel: observe(channel) })
           )
+
+          if (revivedItsThread) await catchUpWith(channel)
         }
       }
     )
+  }
+
+  async function catchUpWith({ discordChannelId }: SimulatedChannel) {
+    await recorded(
+      backfillMissingHistory({
+        ...discord,
+        discordChannelIds: [discordChannelId],
+      })
+    )
+  }
+
+  async function update(channel: SimulatedChannel) {
+    await recorded(handleChannelSnapshot(observe(channel)))
+    await catchUpWith(channel)
   }
 
   async function archive(thread: SimulatedChannel) {
@@ -390,6 +408,8 @@ async function simulate(seed: number) {
     channel: SimulatedChannel,
     hidesWhatItRefuses = chance(0.5)
   ) {
+    const wasHidden = channel.isHidden
+
     channel.isRefused = !channel.isRefused
     channel.isHidden = channel.isRefused && hidesWhatItRefuses
     channel.isRefusedByAnEmptyAnswer =
@@ -397,19 +417,15 @@ async function simulate(seed: number) {
     discord.learnPermissions()
 
     const isAnnounced =
-      isConnected && !channel.isArchived && (channel.isHidden || chance(0.5))
+      isConnected &&
+      !channel.isArchived &&
+      (channel.isHidden || wasHidden || chance(0.5))
 
     await happen(
       `Discord ${channel.isRefused ? 'refuses' : 'allows'} reading ${channel.name}${channel.isHidden ? ', and hides it' : ''}${channel.isRefusedByAnEmptyAnswer ? ', with an empty answer' : ''}${isAnnounced ? ', with a channel update' : ''}`,
       async () => {
         if (!isAnnounced) return
-        if (!channel.isHidden) {
-          await recorded(
-            handleChannelsVisible({ ...discord, channels: [observe(channel)] })
-          )
-
-          return
-        }
+        if (!channel.isHidden) return await update(channel)
 
         await handleChannelsHidden([channel.discordChannelId])
       }
@@ -421,6 +437,7 @@ async function simulate(seed: number) {
 
     await changeAccess(channel, true)
     await post(channel, 1)
+    if (channel.isThread && chance(0.5)) await archive(channel)
     await changeAccess(channel)
     await post(channel, 1)
   }
@@ -555,6 +572,15 @@ async function simulate(seed: number) {
   await reconnect()
   await runEveryJob()
   await reconnect()
+  await runEveryJob()
+
+  for (const channel of discord.channels) {
+    if (channel.isThread) await archive(channel)
+
+    await runEveryJob()
+    await hideForAMoment(channel)
+  }
+
   await runEveryJob()
 
   const missing = await Promise.all(discord.channels.map(missingMessagesOf))

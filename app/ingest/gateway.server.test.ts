@@ -1137,10 +1137,20 @@ function fakeGatewayClient<Fired>({
     channels: { cache: new Collection() },
     guilds: {
       cache: new Collection([
-        [configuredGuildId, { channels: { fetchActiveThreads } }],
+        [
+          configuredGuildId,
+          { channels: { cache: new Collection(), fetch: async () => null } },
+        ],
       ]),
     },
     on,
+    rest: {
+      get: async () => {
+        const { threads } = await fetchActiveThreads()
+
+        return { threads: [...threads.keys()].map((id) => ({ id })) }
+      },
+    },
     user: botDiscordUserId ? { id: botDiscordUserId } : undefined,
     ws: { on },
   } as unknown as Client

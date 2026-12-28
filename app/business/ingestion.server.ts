@@ -743,9 +743,8 @@ const recordIncomingMessage = applySchema(
       const channel = await findOrCreateChannel(trx, guild.id, input.channel)
       const member = await findOrCreateMember(trx, input.author)
 
-      await recordUnarchivingIfArchived(trx, channel.id)
-
-      return await insertMessageWithFirstRevision(trx, {
+      const revival = await recordUnarchivingIfArchived(trx, channel.id)
+      const message = await insertMessageWithFirstRevision(trx, {
         attachments: input.attachments,
         authorMemberId: member.id,
         channelId: channel.id,
@@ -756,6 +755,8 @@ const recordIncomingMessage = applySchema(
         mentionedDiscordUserIds: input.mentionedDiscordUserIds,
         repliedTo: input.repliedTo,
       })
+
+      return { ...message, revivedItsThread: revival !== undefined }
     })
 })
 

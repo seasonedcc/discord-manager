@@ -14,6 +14,7 @@ import {
   type FetchChannelHistory,
 } from '~/business/ingestion.common'
 import {
+  listChannelsMissingHistory,
   listRefusedArchivedThreads,
   reconcileThreadArchivings,
   recordChannelArchiving,
@@ -616,6 +617,19 @@ async function backfillChannel({
   }
 }
 
+async function backfillWhatIsMissingFrom(
+  walk: Parameters<typeof backfillChannel>[0]
+) {
+  const missingHistory = await fromSuccess(listChannelsMissingHistory)(
+    { discordChannelIds: [walk.channel.discordChannelId] },
+    ownerContext()
+  )
+
+  if (missingHistory.length === 0) return undefined
+
+  return await backfillChannel(walk)
+}
+
 type Sweep = {
   lastMessageIds: ChannelLastMessageId[]
   walkingTheHistoryOf?: {
@@ -669,6 +683,7 @@ async function reconnectGateway({
 const feed = {
   archiveThread,
   backfillChannel,
+  backfillWhatIsMissingFrom,
   clearReactions,
   comeBackOnlineKnowing,
   connectGateway,
