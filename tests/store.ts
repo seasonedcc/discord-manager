@@ -1,0 +1,34 @@
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, rmSync } from 'node:fs'
+import * as path from 'node:path'
+import { repositoryRoot } from './mcp-client'
+
+function buildFreshStore(databasePath: string) {
+  if (!path.basename(databasePath).includes('e2e')) {
+    throw new Error(
+      `The E2E database file name must contain "e2e" so a run can never wipe a real store. Got "${databasePath}".`
+    )
+  }
+
+  mkdirSync(path.dirname(databasePath), { recursive: true })
+
+  for (const suffix of ['', '-wal', '-shm']) {
+    rmSync(`${databasePath}${suffix}`, { force: true })
+  }
+
+  const migration = spawnSync(
+    'pnpm',
+    ['exec', 'tsx', './app/db/scripts/migrate.ts'],
+    {
+      cwd: repositoryRoot,
+      env: { ...process.env, DATABASE_PATH: databasePath },
+      stdio: 'inherit',
+    }
+  )
+
+  if (migration.status !== 0) {
+    throw new Error('Migrating the fresh E2E store failed')
+  }
+}
+
+export { buildFreshStore }

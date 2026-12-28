@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { environmentSchema } from '~/env.server'
+import { environmentSchema, httpEnvironmentSchema } from '~/env.server'
 import { environmentSchema as frameworkEnvironmentSchema } from '~/framework/env.server'
 import { describe, expect, it } from '~/test/prelude'
 
@@ -28,16 +28,21 @@ const commentedOutKeys = exampleLines.flatMap(
 
 const documentedKeys = [...uncommentedKeys, ...commentedOutKeys]
 
-const declaredFields = [
+const everyCommandFields = [
   ...Object.entries(environmentSchema.shape),
   ...Object.entries(frameworkEnvironmentSchema.shape),
 ]
 
-const declaredKeys = [...new Set(declaredFields.map(([key]) => key))]
+const declaredKeys = [
+  ...new Set([
+    ...everyCommandFields.map(([key]) => key),
+    ...Object.keys(httpEnvironmentSchema.shape),
+  ]),
+]
 
 const requiredKeys = [
   ...new Set(
-    declaredFields
+    everyCommandFields
       .filter(([, field]) => !field.safeParse(undefined).success)
       .map(([key]) => key)
   ),
@@ -75,7 +80,18 @@ describe('.env.example', () => {
 
     expect(
       notReadyToFillIn,
-      'Discord Manager refuses to start without these keys, so .env.example has to carry each as a live blank assignment — KEY= on its own line — rather than commented out, where copying the file to .env leaves the owner with a process that exits on startup'
+      'No Discord Manager command starts without these keys, so .env.example has to carry each as a live blank assignment — KEY= on its own line — rather than commented out, where copying the file to .env leaves the owner with a process that exits on startup'
+    ).toEqual([])
+  })
+
+  it('leaves the settings only pnpm run mcp:http reads commented out', () => {
+    const live = Object.keys(httpEnvironmentSchema.shape).filter((key) =>
+      uncommentedKeys.includes(key)
+    )
+
+    expect(
+      live,
+      'Only pnpm run mcp:http reads these keys, and an owner whose assistant runs on this machine never needs them. Comment each one out in .env.example so the file asks only for what every owner has to fill in'
     ).toEqual([])
   })
 

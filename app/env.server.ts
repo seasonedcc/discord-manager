@@ -31,6 +31,35 @@ const environmentSchema = z.object({
     .default('https://discord.com/api'),
 })
 
+function unsetWhenBlank(value: unknown) {
+  return typeof value === 'string' && value.trim() === '' ? undefined : value
+}
+
+const httpPortMessage =
+  'MCP_HTTP_PORT must be a whole number from 0 to 65535. Leave it unset to use 4141.'
+
+const httpTokenMessage =
+  'MCP_HTTP_TOKEN must hold the secret every client sends: letters, digits and - . _ ~ + / only, with no spaces. Make one with "openssl rand -hex 32" and put it in .env.'
+
+const httpEnvironmentSchema = z.object({
+  MCP_HTTP_HOST: z.preprocess(unsetWhenBlank, z.string().default('127.0.0.1')),
+  MCP_HTTP_PORT: z.preprocess(
+    unsetWhenBlank,
+    z.coerce
+      .number({ error: httpPortMessage })
+      .int(httpPortMessage)
+      .min(0, httpPortMessage)
+      .max(65535, httpPortMessage)
+      .default(4141)
+  ),
+  MCP_HTTP_TOKEN: z.preprocess(
+    unsetWhenBlank,
+    z
+      .string({ error: httpTokenMessage })
+      .regex(/^[A-Za-z0-9\-._~+/]+=*$/, httpTokenMessage)
+  ),
+})
+
 const getEnvironment = makeTypedEnv(environmentSchema, { transform: camelKeys })
 
 const env = () => getEnvironment(process.env)
@@ -46,4 +75,21 @@ function requireEnvironment() {
   }
 }
 
-export { env, environmentSchema, requireEnvironment }
+function requireHttpEnvironment() {
+  const environment = httpEnvironmentSchema.safeParse(process.env)
+
+  if (!environment.success) {
+    for (const { message } of environment.error.issues) console.error(message)
+    process.exit(1)
+  }
+
+  return camelKeys(environment.data)
+}
+
+export {
+  env,
+  environmentSchema,
+  httpEnvironmentSchema,
+  requireEnvironment,
+  requireHttpEnvironment,
+}

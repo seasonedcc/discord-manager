@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { type ServerResponse, createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import * as path from 'node:path'
@@ -7,6 +8,9 @@ import {
   StdioClientTransport,
   getDefaultEnvironment,
 } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
+import type { Tool } from '@modelcontextprotocol/sdk/types.js'
 import { recordToolCall } from './coverage/gate'
 import { nextDiscordId } from './discord-ids'
 
@@ -21,6 +25,9 @@ const serverEnvironment = {
   DISCORD_GUILD_ID: '1400000000000000001',
   DISCORD_OWNER_USER_ID: '1400000000000000002',
 }
+
+const httpServerToken = 'end-to-end-http-token'
+const httpServerPatienceMilliseconds = 15_000
 
 const channelMessagesPath = /^\/v10\/channels\/(\d{17,20})\/messages$/
 const channelMessagePath =
@@ -195,6 +202,7 @@ async function startDiscordDouble() {
   const serverReads: string[] = []
   let heldServer: HeldServer | undefined
   let refusingServerReads = false
+  let beforeAnsweringSends = async () => {}
 
   function serveServerRead(
     response: ServerResponse,
@@ -305,11 +313,13 @@ async function startDiscordDouble() {
     })
   }
 
-  function serveSend(
+  async function serveSend(
     response: ServerResponse,
     discordChannelId: string,
     body: Buffer
   ) {
+    await beforeAnsweringSends()
+
     if (refusedChannelIds.has(discordChannelId)) {
       return answer(response, 403, {
         message: 'Missing Permissions',
@@ -587,6 +597,9 @@ async function startDiscordDouble() {
       refusedChannelIds.delete(discordChannelId)
     },
     baseUrl: `http://127.0.0.1:${port}`,
+    beforeAnsweringSends(happen: () => Promise<void>) {
+      beforeAnsweringSends = happen
+    },
     forgetsMessage(discordMessageId: string) {
       heldMessages.delete(discordMessageId)
       forgottenMessageIds.add(discordMessageId)
@@ -639,24 +652,15 @@ type McpSession = {
     input?: Record<string, unknown>
   ) => Promise<ToolErrors>
   close: () => Promise<void>
-  discord: Awaited<ReturnType<typeof startDiscordDouble>>
+  discord: DiscordDouble
+  listTools: () => Promise<Tool[]>
 }
+
+type DiscordDouble = Awaited<ReturnType<typeof startDiscordDouble>>
 
 const openSessions = new Set<McpSession>()
 
-async function openMcpSession() {
-  const discord = await startDiscordDouble()
-  const transport = new StdioClientTransport({
-    args: ['run', 'mcp'],
-    command: 'pnpm',
-    cwd: repositoryRoot,
-    env: {
-      ...getDefaultEnvironment(),
-      ...serverEnvironment,
-      DISCORD_API_BASE_URL: discord.baseUrl,
-    },
-    stderr: 'inherit',
-  })
+async function openSession(transport: Transport, discord: DiscordDouble) {
   const client = new Client({
     name: 'discord-manager-end-to-end',
     version: '0.1.0',
@@ -700,6 +704,11 @@ async function openMcpSession() {
       return payload as ToolErrors
     },
     discord,
+    async listTools() {
+      const { tools } = await client.listTools()
+
+      return tools
+    },
     async close() {
       openSessions.delete(session)
       await client.close()
@@ -712,9 +721,191 @@ async function openMcpSession() {
   return session
 }
 
+async function openMcpSession() {
+  const discord = await startDiscordDouble()
+
+  return await openSession(
+    new StdioClientTransport({
+      args: ['run', 'mcp'],
+      command: 'pnpm',
+      cwd: repositoryRoot,
+      env: {
+        ...getDefaultEnvironment(),
+        ...serverEnvironment,
+        DISCORD_API_BASE_URL: discord.baseUrl,
+      },
+      stderr: 'inherit',
+    }),
+    discord
+  )
+}
+
+const runningHttpServers = new Map<number, () => Promise<void>>()
+
+function signalProcessGroup(leader: number, signal: NodeJS.Signals | 0) {
+  try {
+    return process.kill(-leader, signal)
+  } catch {
+    return false
+  }
+}
+
+process.once('exit', () => {
+  for (const leader of runningHttpServers.keys()) {
+    signalProcessGroup(leader, 'SIGKILL')
+  }
+})
+
+for (const signal of ['SIGHUP', 'SIGINT', 'SIGTERM'] as const) {
+  process.once(signal, () => process.exit(1))
+}
+
+async function waitUntil(
+  isTrue: () => boolean | Promise<boolean>,
+  complaint: string
+) {
+  const deadline = Date.now() + httpServerPatienceMilliseconds
+
+  while (!(await isTrue())) {
+    if (Date.now() > deadline) throw new Error(complaint)
+
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+}
+
+async function launchHttpServer(environment: Record<string, string>) {
+  const server = spawn('pnpm', ['run', 'mcp:http'], {
+    cwd: repositoryRoot,
+    detached: true,
+    env: {
+      ...getDefaultEnvironment(),
+      ...serverEnvironment,
+      MCP_HTTP_HOST: '127.0.0.1',
+      MCP_HTTP_PORT: '0',
+      MCP_HTTP_TOKEN: httpServerToken,
+      ...environment,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const leader = server.pid
+
+  if (!leader) throw new Error('This machine cannot run pnpm')
+
+  const stop = async () => {
+    signalProcessGroup(leader, 'SIGTERM')
+
+    try {
+      await waitUntil(
+        () => !signalProcessGroup(leader, 0),
+        'The HTTP server outlived its SIGTERM'
+      )
+    } catch (error) {
+      signalProcessGroup(leader, 'SIGKILL')
+      throw error
+    } finally {
+      runningHttpServers.delete(leader)
+    }
+  }
+
+  runningHttpServers.set(leader, stop)
+
+  let output = ''
+
+  const outcome = await new Promise<{
+    exitCode: number | null
+    origin?: string
+  }>((resolve) => {
+    for (const stream of [server.stdout, server.stderr]) {
+      stream.on('data', (chunk: Buffer) => {
+        output += chunk
+
+        const origin = output.match(/serving MCP at (\S+)\/mcp\n/)?.[1]
+
+        if (origin) resolve({ exitCode: null, origin })
+      })
+    }
+
+    server.once('close', (exitCode) => resolve({ exitCode }))
+  })
+
+  return { ...outcome, output, stop }
+}
+
+async function startHttpServer(environment: Record<string, string> = {}) {
+  const { origin, output, stop } = await launchHttpServer(environment)
+
+  if (!origin) throw new Error(`The HTTP server never started: ${output}`)
+
+  return {
+    origin,
+    port: new URL(origin).port,
+    stop,
+    async stopsAccepting() {
+      await waitUntil(
+        () =>
+          fetch(origin).then(
+            () => false,
+            () => true
+          ),
+        'The HTTP server still accepts connections'
+      )
+    },
+  }
+}
+
+async function startHttpServerExpectingRefusal(
+  environment: Record<string, string>
+) {
+  const { exitCode, origin, output } = await launchHttpServer(environment)
+
+  if (origin) {
+    throw new Error(
+      `The HTTP server was expected to refuse to start, but said: ${output}`
+    )
+  }
+
+  return { exitCode, output }
+}
+
+function httpClientTransport(origin: string, headers: Record<string, string>) {
+  return new StreamableHTTPClientTransport(new URL('/mcp', origin), {
+    requestInit: { headers },
+  })
+}
+
+async function openHttpMcpSession() {
+  const discord = await startDiscordDouble()
+  const server = await startHttpServer({
+    DISCORD_API_BASE_URL: discord.baseUrl,
+  })
+  const session = await openSession(
+    httpClientTransport(server.origin, {
+      authorization: `Bearer ${httpServerToken}`,
+    }),
+    discord
+  )
+
+  return { ...session, server }
+}
+
+async function stopHttpServers() {
+  for (const stop of [...runningHttpServers.values()]) await stop()
+}
+
 async function closeOpenSessions() {
   for (const session of [...openSessions]) await session.close()
 }
 
-export { closeOpenSessions, openMcpSession, repositoryRoot, serverEnvironment }
+export {
+  closeOpenSessions,
+  httpClientTransport,
+  httpServerToken,
+  openHttpMcpSession,
+  openMcpSession,
+  repositoryRoot,
+  serverEnvironment,
+  startHttpServer,
+  startHttpServerExpectingRefusal,
+  stopHttpServers,
+}
 export type { HeldChannel, HeldServer }

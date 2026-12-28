@@ -1,5 +1,4 @@
-import { spawnSync } from 'node:child_process'
-import { mkdirSync, readdirSync, rmSync } from 'node:fs'
+import { readdirSync } from 'node:fs'
 import * as path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { db } from '~/db/db.server'
@@ -8,12 +7,13 @@ import {
   closeOpenSessions,
   repositoryRoot,
   serverEnvironment,
+  stopHttpServers,
 } from './mcp-client'
 import { seedTheStore } from './seed'
 import { type Spec, takeRegisteredSpecs } from './spec'
+import { buildFreshStore } from './store'
 
 const specsFolder = path.join(repositoryRoot, 'tests')
-const databasePath = serverEnvironment.DATABASE_PATH
 
 const requestedRepeats = Number(
   process.argv.find((argument) => argument.startsWith('--repeat='))?.slice(9) ??
@@ -22,30 +22,6 @@ const requestedRepeats = Number(
 const filters = process.argv
   .slice(2)
   .filter((argument) => !argument.startsWith('--'))
-
-function freshStore() {
-  if (!path.basename(databasePath).includes('e2e')) {
-    throw new Error(
-      `The E2E database file name must contain "e2e" so a run can never wipe a real store. Got "${databasePath}".`
-    )
-  }
-
-  mkdirSync(path.dirname(databasePath), { recursive: true })
-
-  for (const suffix of ['', '-wal', '-shm']) {
-    rmSync(`${databasePath}${suffix}`, { force: true })
-  }
-
-  const migration = spawnSync(
-    'pnpm',
-    ['exec', 'tsx', './app/db/scripts/migrate.ts'],
-    { cwd: repositoryRoot, env: process.env, stdio: 'inherit' }
-  )
-
-  if (migration.status !== 0) {
-    throw new Error('Migrating the fresh E2E store failed')
-  }
-}
 
 const loadedSpecs = new Map<string, Spec>()
 
@@ -73,7 +49,7 @@ async function loadSpec(fileName: string) {
 
 Object.assign(process.env, serverEnvironment)
 
-freshStore()
+buildFreshStore(serverEnvironment.DATABASE_PATH)
 
 await seedTheStore()
 
@@ -103,6 +79,7 @@ for (let attempt = 1; attempt <= requestedRepeats; attempt += 1) {
       console.error(error)
     } finally {
       await closeOpenSessions()
+      await stopHttpServers()
     }
   }
 }
