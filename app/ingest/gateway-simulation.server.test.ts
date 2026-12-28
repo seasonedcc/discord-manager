@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto'
 import { setImmediate as letVitestReport } from 'node:timers/promises'
-import type { Result } from 'composable-functions'
 import {
   ChannelFlagsBitField,
   type Client,
   Collection,
+  Events,
+  GatewayDispatchEvents,
+  MessageFlagsBitField,
   PermissionsBitField,
   Status,
 } from 'discord.js'
@@ -25,15 +27,11 @@ import {
 import { afterEach, db, describe, expect, it } from '~/test/prelude'
 import { waitForTheStoreClockToTick } from '~/test/store-clock'
 import {
-  backfillMissingHistory,
-  handleChannelSnapshot,
-  handleChannelsHidden,
-  handleGatewayConnected,
-  handleGatewayDisconnected,
-  handleIncomingMessage,
   makeChannelHistoryFetcher,
+  registerGatewayListeners,
 } from './gateway.server'
 
+const channelObfuscatedFlag = 1 << 17
 const eventsPerSequence = 70
 const sequenceCount = Number(process.env.SIMULATED_SEQUENCES ?? 50)
 const seeds = Array.from({ length: sequenceCount }, (_, index) => index + 1)
@@ -52,6 +50,7 @@ afterEach(async () => {
 
 type SimulatedChannel = {
   discordChannelId: string
+  hasArchivedUnseen: boolean
   isArchived: boolean
   isExcusedUntilItsNextPost: boolean
   isHidden: boolean
@@ -142,6 +141,7 @@ function writeMessages(count: number) {
 function openChannel(name: string, { isThread }: { isThread: boolean }) {
   return {
     discordChannelId: nextSnowflake(),
+    hasArchivedUnseen: false,
     isArchived: false,
     isExcusedUntilItsNextPost: false,
     isHidden: false,
@@ -162,26 +162,75 @@ function isListed({ isArchived, isHidden }: SimulatedChannel) {
   return !isArchived && !isHidden
 }
 
-function observe(channel: SimulatedChannel) {
+function isRemembered({ hasArchivedUnseen, isArchived }: SimulatedChannel) {
+  return !isArchived || hasArchivedUnseen
+}
+
+function flagsOf({ isHidden }: SimulatedChannel) {
+  return new ChannelFlagsBitField(isHidden ? channelObfuscatedFlag : 0)
+}
+
+function asDiscordHandsIt(channel: SimulatedChannel) {
+  const { discordChannelId, hasArchivedUnseen, isThread, name } = channel
+
   return {
-    archived: channel.isThread ? channel.isArchived : undefined,
-    discordChannelId: channel.discordChannelId,
-    discordGuildId: ownerContext().owner.guildId,
-    isThread: channel.isThread,
-    name: channel.name,
+    archived: isThread ? channel.isArchived && !hasArchivedUnseen : undefined,
+    flags: flagsOf(channel),
+    guildId: ownerContext().owner.guildId,
+    id: discordChannelId,
+    isDMBased: () => false,
+    isTextBased: () => true,
+    isThread: () => isThread,
+    name,
+    parent: isThread
+      ? { flags: flagsOf(channel), isThread: () => false, name: 'a forum' }
+      : null,
+    parentId: isThread ? forumOf(channel) : null,
   }
 }
 
-async function recorded<Recorded>(
-  handling: Promise<Result<Recorded> | undefined>
-) {
-  const result = await handling
+function forumOf({ discordChannelId }: SimulatedChannel) {
+  return `the forum of ${discordChannelId}`
+}
 
-  if (!result?.success) {
-    throw new Error('the simulated gateway failed to record an event')
+function asDiscordUpdates(channel: SimulatedChannel) {
+  const handed = asDiscordHandsIt(channel)
+  const guild = {
+    channels: {
+      cache: new Collection(isRemembered(channel) ? [[handed.id, handed]] : []),
+    },
   }
 
-  return result.data
+  if (!channel.isThread) return { ...handed, guild }
+
+  return {
+    ...handed,
+    guild,
+    id: forumOf(channel),
+    isTextBased: () => false,
+    isThread: () => false,
+    parent: null,
+    parentId: null,
+  }
+}
+
+function asDiscordDelivers(
+  channel: SimulatedChannel,
+  { author, content, discordCreatedAt, discordMessageId }: BackfilledMessage
+) {
+  return {
+    attachments: new Collection(),
+    author: { ...author, id: author.discordUserId },
+    channel: asDiscordHandsIt(channel),
+    channelId: channel.discordChannelId,
+    content,
+    createdAt: new Date(discordCreatedAt),
+    embeds: [],
+    flags: new MessageFlagsBitField(),
+    id: discordMessageId,
+    inGuild: () => true,
+    mentions: { users: new Collection() },
+  }
 }
 
 async function missingMessagesOf(channel: SimulatedChannel) {
@@ -276,8 +325,11 @@ function simulateDiscord(events: string[], isConnected: () => boolean) {
 
   return {
     channels,
-    fetchActiveThreadDiscordChannelIds: async () =>
-      threads.filter(isListed).map(({ discordChannelId }) => discordChannelId),
+    listActiveThreads: async () => ({
+      threads: threads
+        .filter(isListed)
+        .map(({ discordChannelId }) => ({ id: discordChannelId })),
+    }),
     fetchChannelHistory,
     fetchLastMessageIds,
     goDownAfter: (answers: number) => {
@@ -292,9 +344,46 @@ function simulateDiscord(events: string[], isConnected: () => boolean) {
         channel.isKnownToBeRefused = channel.isRefusedByAnEmptyAnswer
       }
     },
-    observeChannels: () => channels.filter(isListed).map(observe),
-    observeChannelsWithoutMessages: () => [],
     threads,
+  }
+}
+
+type GatewayListener = (...happening: unknown[]) => Promise<unknown>
+
+function startADaemon(discord: ReturnType<typeof simulateDiscord>) {
+  const listeners = new Map<string, GatewayListener>()
+  const on = (event: string, listener: GatewayListener) =>
+    listeners.set(event, listener)
+  const channels = {
+    get cache() {
+      return new Collection(
+        discord.channels
+          .filter(isRemembered)
+          .map((channel) => [
+            channel.discordChannelId,
+            asDiscordHandsIt(channel),
+          ])
+      )
+    },
+  }
+
+  registerGatewayListeners(
+    {
+      channels,
+      guilds: { cache: { get: () => ({ channels }) } },
+      on,
+      rest: { get: discord.listActiveThreads },
+      ws: { on },
+    } as unknown as Client,
+    discord
+  )
+
+  return async (event: string, ...happening: unknown[]) => {
+    const listen = listeners.get(event)
+
+    if (!listen) throw new Error(`the daemon does not listen for ${event}`)
+
+    await listen(...happening)
   }
 }
 
@@ -307,6 +396,7 @@ async function simulate(seed: number) {
   const events: string[] = []
   const discord = simulateDiscord(events, () => isConnected)
   const forgetsUnfinishedRuns = chance(0.5)
+  let hear = startADaemon(discord)
   let isUnreliable = true
   let isRunning = false
   let isConnected = false
@@ -356,6 +446,7 @@ async function simulate(seed: number) {
     const isRevivalReported = isRevived && isDelivered && chance(0.5)
 
     channel.isArchived = false
+    channel.hasArchivedUnseen = false
     channel.isExcusedUntilItsNextPost =
       !isDelivered && (isRevived || channel.isExcusedUntilItsNextPost)
     channel.messages.push(...messages)
@@ -365,42 +456,49 @@ async function simulate(seed: number) {
       async () => {
         if (!isDelivered) return
 
-        if (isRevivalReported) await update(channel)
+        if (isRevivalReported) await hearAnUpdateOf(channel)
 
         for (const message of messages) {
-          const { revivedItsThread } = await recorded(
-            handleIncomingMessage({ ...message, channel: observe(channel) })
-          )
-
-          if (revivedItsThread) await catchUpWith(channel)
+          await hear(Events.MessageCreate, asDiscordDelivers(channel, message))
         }
       }
     )
   }
 
-  async function catchUpWith({ discordChannelId }: SimulatedChannel) {
-    await recorded(
-      backfillMissingHistory({
-        ...discord,
-        discordChannelIds: [discordChannelId],
-      })
-    )
+  async function hearAnUpdateOf(thread: SimulatedChannel) {
+    await hear(Events.ThreadUpdate, undefined, asDiscordHandsIt(thread))
   }
 
-  async function update(channel: SimulatedChannel) {
-    await recorded(handleChannelSnapshot(observe(channel)))
-    await catchUpWith(channel)
+  async function hearTheThreadListOf(channel: SimulatedChannel) {
+    const active = [channel].filter(isListed)
+
+    await hear(GatewayDispatchEvents.ThreadListSync, {
+      channel_ids: [forumOf(channel)],
+      guild_id: ownerContext().owner.guildId,
+      threads: active.map(({ discordChannelId }) => ({ id: discordChannelId })),
+    })
+    channel.hasArchivedUnseen = false
+    await hear(
+      Events.ThreadListSync,
+      new Collection(
+        active.map((thread) => [
+          thread.discordChannelId,
+          asDiscordHandsIt(thread),
+        ])
+      )
+    )
   }
 
   async function archive(thread: SimulatedChannel) {
     if (thread.isArchived) return
 
+    const isSeen = isConnected && !thread.isHidden
+
     thread.isArchived = true
+    thread.hasArchivedUnseen = !isSeen
 
     await happen(`${thread.name} archives`, async () => {
-      if (!isConnected || thread.isHidden) return
-
-      await recorded(handleChannelSnapshot(observe(thread)))
+      if (isSeen) await hearAnUpdateOf(thread)
     })
   }
 
@@ -417,17 +515,21 @@ async function simulate(seed: number) {
     discord.learnPermissions()
 
     const isAnnounced =
-      isConnected &&
-      !channel.isArchived &&
-      (channel.isHidden || wasHidden || chance(0.5))
+      isConnected && (channel.isHidden || wasHidden || chance(0.5))
+    const isRevealed = isAnnounced && wasHidden
+    const bringsThreadsFirst = isRevealed && channel.isThread && chance(0.5)
 
     await happen(
-      `Discord ${channel.isRefused ? 'refuses' : 'allows'} reading ${channel.name}${channel.isHidden ? ', and hides it' : ''}${channel.isRefusedByAnEmptyAnswer ? ', with an empty answer' : ''}${isAnnounced ? ', with a channel update' : ''}`,
+      `Discord ${channel.isRefused ? 'refuses' : 'allows'} reading ${channel.name}${channel.isHidden ? ', and hides it' : ''}${channel.isRefusedByAnEmptyAnswer ? ', with an empty answer' : ''}${isAnnounced ? ', with a channel update' : ''}${bringsThreadsFirst ? ' after the thread list' : ''}`,
       async () => {
         if (!isAnnounced) return
-        if (!channel.isHidden) return await update(channel)
+        if (bringsThreadsFirst) await hearTheThreadListOf(channel)
 
-        await handleChannelsHidden([channel.discordChannelId])
+        await hear(Events.ChannelUpdate, undefined, asDiscordUpdates(channel))
+
+        if (isRevealed && channel.isThread && !bringsThreadsFirst) {
+          await hearTheThreadListOf(channel)
+        }
       }
     )
   }
@@ -446,17 +548,18 @@ async function simulate(seed: number) {
     if (isConnected) return
 
     isConnected = true
+    for (const thread of discord.threads) thread.hasArchivedUnseen = false
     discord.learnPermissions()
 
     if (isUnreliable && isRunning && chance(0.3)) {
       await post(oneOf(discord.channels), 1)
+
+      if (chance(0.3)) return await disconnect()
     }
 
     isRunning = true
 
-    await happen('the bot connects', async () => {
-      await handleGatewayConnected(discord)
-    })
+    await happen('the bot connects', () => hear(Events.ShardReady))
   }
 
   async function disconnect() {
@@ -464,9 +567,15 @@ async function simulate(seed: number) {
 
     isConnected = false
 
-    await happen('the bot disconnects', async () => {
-      await handleGatewayDisconnected()
-    })
+    await happen('the bot disconnects', () => hear(Events.ShardReconnecting))
+  }
+
+  async function failToReconnect() {
+    if (isConnected) return
+
+    await happen('an attempt to reconnect fails', () =>
+      hear(Events.ShardReconnecting)
+    )
   }
 
   async function kill() {
@@ -475,6 +584,7 @@ async function simulate(seed: number) {
     isRunning = false
     isConnected = false
     queue = []
+    hear = startADaemon(discord)
 
     await happen('the daemon is killed')
   }
@@ -531,6 +641,7 @@ async function simulate(seed: number) {
     { happen: () => hideForAMoment(oneOf(discord.channels)), weight: 2 },
     { happen: connect, weight: 3 },
     { happen: disconnect, weight: 2 },
+    { happen: failToReconnect, weight: 3 },
     { happen: kill, weight: 1 },
     { happen: runNextJob, weight: 2 },
     { happen: runEveryJob, weight: 6 },
@@ -595,7 +706,7 @@ async function simulate(seed: number) {
   }
 }
 
-describe('handleGatewayConnected', () => {
+describe('registerGatewayListeners', () => {
   it.each(seeds)(
     'leaves no message missing after the random events of seed %i',
     async (seed) => {
