@@ -41,8 +41,10 @@ type IngestionStatus = {
 }
 
 test('ingestion status owns up to the channels no backfill has visited', async () => {
-  const { archiving, backfill, clock, shortDrop } = fixtures()
+  const { archiving, backfill, clock, liveAheadOfTheSweep, shortDrop } =
+    fixtures()
   const [finalSweep] = archiving.finalSweep.runs
+  const [catchUp] = liveAheadOfTheSweep.sweep.runs
   const [recovery] = shortDrop.reconnect.runs
   const session = await openMcpSession()
 
@@ -69,7 +71,7 @@ test('ingestion status owns up to the channels no backfill has visited', async (
 
   assert.equal(ingestion.backfill.status, 'running')
   assert.deepEqual(ingestion.backfill.channels, {
-    completed: 2,
+    completed: 3,
     failed: 0,
     reactionsUnread: 1,
     running: 0,
@@ -94,12 +96,14 @@ test('ingestion status owns up to the channels no backfill has visited', async (
     ingestion.backfill.fetchedMessageCount,
     backfill.fetchedMessageCount +
       finalSweep.fetchedMessageCount +
+      catchUp.fetchedMessageCount +
       recovery.fetchedMessageCount
   )
   assert.equal(
     ingestion.backfill.storedMessageCount,
     backfill.storedMessageCount +
       finalSweep.storedMessageCount +
+      catchUp.storedMessageCount +
       recovery.storedMessageCount
   )
   assert.ok(ingestion.backfill.lastCheckedAt !== null)

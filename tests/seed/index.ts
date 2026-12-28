@@ -1,5 +1,6 @@
 import { ownerContext } from '~/business/auth.server'
 import { aChannelLeavesTheBotsView } from './a-channel-leaves-the-bots-view'
+import { aLiveMessageLandsAheadOfTheSweep } from './a-live-message-lands-ahead-of-the-sweep'
 import { aQuestionGetsAnsweredWithAReaction } from './a-question-gets-answered-with-a-reaction'
 import { aShortDropHidesAMessage } from './a-short-drop-hides-a-message'
 import { aThreadArchivesWhileTheBotIsAway } from './a-thread-archives-while-the-bot-is-away'
@@ -80,6 +81,10 @@ async function feedEveryJourney() {
     clock,
     members,
   })
+  const liveAheadOfTheSweep = await aLiveMessageLandsAheadOfTheSweep({
+    clock,
+    members,
+  })
   const shortDrop = await aShortDropHidesAMessage({
     channels: { releaseThread },
     clock,
@@ -95,6 +100,7 @@ async function feedEveryJourney() {
     botAnswers,
     channels: {
       ...channels,
+      billing: liveAheadOfTheSweep.billing,
       hotfixThread: archiving.hotfixThread,
       lobby,
       releaseThread,
@@ -103,6 +109,7 @@ async function feedEveryJourney() {
     },
     clock,
     guild,
+    liveAheadOfTheSweep,
     members,
     messages,
     owner,

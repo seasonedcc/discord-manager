@@ -431,12 +431,16 @@ async function backfillChannel({
   channel: SeededChannel
   history: BackfilledMessage[]
 }) {
-  let servedPages = 0
-  const fetchChannelHistory: FetchChannelHistory = async () => {
-    servedPages += 1
-
-    return servedPages === 1 ? history : []
-  }
+  const fetchChannelHistory: FetchChannelHistory = async ({
+    afterDiscordMessageId,
+    limit,
+  }) =>
+    history
+      .filter(
+        ({ discordMessageId }) =>
+          BigInt(discordMessageId) > BigInt(afterDiscordMessageId)
+      )
+      .slice(0, limit)
 
   const run = await withADistinctInstant(
     fromSuccess(runChannelBackfill)(
@@ -456,26 +460,18 @@ async function backfillChannel({
   }
 }
 
-async function reconnectGateway({
-  activeThreadDiscordChannelIds,
-  lastMessageIds,
-  walkingTheHistoryOf = [],
-}: {
-  activeThreadDiscordChannelIds: string[]
+type Sweep = {
   lastMessageIds: ChannelLastMessageId[]
   walkingTheHistoryOf?: {
     channel: SeededChannel
     history: BackfilledMessage[]
   }[]
-}) {
-  await connectGateway()
-  await withADistinctInstant(
-    fromSuccess(reconcileThreadArchivings)(
-      { activeThreadDiscordChannelIds },
-      ownerContext()
-    )
-  )
+}
 
+async function sweepChannels({
+  lastMessageIds,
+  walkingTheHistoryOf = [],
+}: Sweep) {
   const { channelIds: sweptChannelIds } = await withADistinctInstant(
     fromSuccess(runBackfillSweep)(
       { fetchLastMessageIds: async () => lastMessageIds },
@@ -497,6 +493,21 @@ async function reconnectGateway({
   }
 }
 
+async function reconnectGateway({
+  activeThreadDiscordChannelIds,
+  ...sweep
+}: Sweep & { activeThreadDiscordChannelIds: string[] }) {
+  await connectGateway()
+  await withADistinctInstant(
+    fromSuccess(reconcileThreadArchivings)(
+      { activeThreadDiscordChannelIds },
+      ownerContext()
+    )
+  )
+
+  return await sweepChannels(sweep)
+}
+
 const feed = {
   backfillChannel,
   clearReactions,
@@ -512,6 +523,7 @@ const feed = {
   postMessage,
   reactToMessage,
   reconnectGateway,
+  sweepChannels,
   undoReaction,
 }
 
