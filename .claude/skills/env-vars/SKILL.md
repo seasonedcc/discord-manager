@@ -27,7 +27,7 @@ Product code — `app/business/`, `app/mcp/`, `app/ingest/`, `app/db/`, `app/tes
 
 ### Why two independent singletons
 
-Each `env()` parses `process.env` through its own `makeTypedEnv` instance. Caching is built into `makeTypedEnv`, so the `() => getEnvironment(process.env)` wrapper is enough. The two share no state, which is exactly the point: the framework validates what it needs, and the app validates everything.
+Each `env()` parses `process.env` through its own `makeTypedEnv` instance. Nothing is cached: every `env()` call reads and validates `process.env` afresh, so a variable changed mid-process, as tests do, is seen by the next call. The two share no state, which is exactly the point: the framework validates what it needs, and the app validates everything.
 
 ## Read configuration through `env()`
 
@@ -93,7 +93,7 @@ const env = () => getEnvironment(process.env)
 
 - Schema-agnostic — it accepts any Standard Schema; this project uses Zod
 - `transform: camelKeys` from `string-ts` converts `SNAKE_CASE` keys to camelCase, so `DISCORD_GUILD_ID` reads as `env().discordGuildId`
-- Caches by default, so the thin wrapper is all that is needed
+- Validates again on every call, because its `cache` option is off by default and neither env turns it on
 - Every call to the factory creates an independent instance, so the two tiers never interfere
 
 ## Schema duplication is intentional
