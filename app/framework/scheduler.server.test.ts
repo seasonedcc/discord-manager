@@ -116,6 +116,87 @@ describe('makeJob', () => {
     expect(seen).toEqual(['first', 'letting the queue drain'])
   })
 
+  it('skips a deduped enqueue only while one with the same key is waiting', async () => {
+    const finished = deferred()
+    const seen: string[] = []
+    const visitRoom = makeJob(
+      'visitRoom',
+      async ({ room, visit }: { room: string; visit: string }) => {
+        seen.push(`${room}, ${visit}`)
+        if (visit === 'last') finished.resolve()
+        if (visit !== 'first') return
+
+        visitRoom.enqueue({ room, visit: 'while the first is running' })
+        visitRoom.enqueue({ room, visit: 'while the second waits' })
+      },
+      { dedupe: ({ room }) => room }
+    )
+    const runner = makeSchedulerRunner([visitRoom])
+
+    visitRoom.enqueue({ room: 'kitchen', visit: 'first' })
+    visitRoom.enqueue({ room: 'kitchen', visit: 'while the first waits' })
+    visitRoom.enqueue({ room: 'attic', visit: 'only' })
+    visitRoom.enqueue({ room: 'cellar', visit: 'last' })
+    runner.start()
+    await finished.promise
+    await runner.stop()
+    runner.start()
+    await runner.stop()
+
+    expect(seen).toEqual([
+      'kitchen, first',
+      'attic, only',
+      'cellar, last',
+      'kitchen, while the first is running',
+    ])
+  })
+
+  it('keeps two jobs apart when they are waiting under the same key', async () => {
+    const seen: string[] = []
+    const keyedByRoom = (jobName: string) =>
+      makeJob(
+        jobName,
+        async (room: string) => {
+          seen.push(`${jobName} the ${room}`)
+        },
+        { dedupe: (room) => room }
+      )
+    const sweep = keyedByRoom('sweep')
+    const paint = keyedByRoom('paint')
+    const runner = makeSchedulerRunner([sweep, paint])
+
+    sweep.enqueue('attic')
+    paint.enqueue('attic')
+    runner.start()
+    await vi.waitFor(() => expect(seen).toHaveLength(2))
+    await runner.stop()
+
+    expect(seen).toEqual(['sweep the attic', 'paint the attic'])
+  })
+
+  it('drops the retry of a deduped job when a newer one is already waiting', async () => {
+    vi.useFakeTimers()
+    const seen: string[] = []
+    const visitRoom = makeJob(
+      'visitRoom',
+      async ({ visit }: { room: string; visit: string }) => {
+        seen.push(visit)
+        if (visit === 'failing') throw new Error('Discord said no')
+      },
+      { dedupe: ({ room }) => room, retryDelayMs: 10 }
+    )
+    const runner = makeSchedulerRunner([visitRoom])
+
+    runner.start()
+    visitRoom.enqueue({ room: 'kitchen', visit: 'failing' })
+    await vi.advanceTimersByTimeAsync(5)
+    visitRoom.enqueue({ room: 'kitchen', visit: 'while the retry backs off' })
+    await vi.advanceTimersByTimeAsync(100)
+    await runner.stop()
+
+    expect(seen).toEqual(['failing', 'while the retry backs off'])
+  })
+
   it('still enqueues a job that does not ask to be deduped', async () => {
     const finished = deferred()
     const seen: string[] = []

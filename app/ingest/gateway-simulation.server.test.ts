@@ -26,6 +26,8 @@ import { afterEach, db, describe, expect, it } from '~/test/prelude'
 import { waitForTheStoreClockToTick } from '~/test/store-clock'
 import {
   handleChannelSnapshot,
+  handleChannelsHidden,
+  handleChannelsVisible,
   handleGatewayConnected,
   handleGatewayDisconnected,
   handleIncomingMessage,
@@ -62,6 +64,7 @@ type SimulatedChannel = {
 }
 
 type QueuedJob = {
+  channelId?: string
   isSweep: boolean
   run: () => Promise<void>
 }
@@ -306,17 +309,28 @@ async function simulate(seed: number) {
   let queue: QueuedJob[] = []
   let lookUpGoneThreads: QueuedJob['run'] | undefined
 
+  function enqueue(job: QueuedJob) {
+    const isWaiting = queue.some(
+      ({ channelId, isSweep }) =>
+        channelId === job.channelId && isSweep === job.isSweep
+    )
+
+    if (!isWaiting) queue.push(job)
+  }
+
   vi.stubEnv('DISCORD_GUILD_ID', nextSnowflake())
   vi.spyOn(backfillIngestedChannels, 'enqueue').mockImplementation((sweep) => {
-    if (queue.some(({ isSweep }) => isSweep)) return
-
-    queue.push({
+    enqueue({
       isSweep: true,
       run: () => backfillIngestedChannels.run(sweep),
     })
   })
   vi.spyOn(backfillChannel, 'enqueue').mockImplementation((backfill) => {
-    queue.push({ isSweep: false, run: () => backfillChannel.run(backfill) })
+    enqueue({
+      channelId: backfill.channelId,
+      isSweep: false,
+      run: () => backfillChannel.run(backfill),
+    })
   })
 
   vi.spyOn(recordRemovalsOfGoneThreads, 'enqueue').mockImplementation(
@@ -373,21 +387,28 @@ async function simulate(seed: number) {
   }
 
   async function changeAccess(channel: SimulatedChannel) {
-    const wasHidden = channel.isHidden
-
     channel.isRefused = !channel.isRefused
     channel.isHidden = channel.isRefused && chance(0.5)
     channel.isRefusedByAnEmptyAnswer =
       channel.isRefused && !channel.isHidden && chance(0.5)
     discord.learnPermissions()
 
-    await happen(
-      `Discord ${channel.isRefused ? 'refuses' : 'allows'} reading ${channel.name}${channel.isHidden ? ', and hides it' : ''}${channel.isRefusedByAnEmptyAnswer ? ', with an empty answer' : ''}`,
-      async () => {
-        if (!isConnected || wasHidden === channel.isHidden) return
-        if (wasHidden) await recorded(handleChannelSnapshot(observe(channel)))
+    const isAnnounced =
+      isConnected && !channel.isArchived && (channel.isHidden || chance(0.5))
 
-        backfillIngestedChannels.enqueue(discord)
+    await happen(
+      `Discord ${channel.isRefused ? 'refuses' : 'allows'} reading ${channel.name}${channel.isHidden ? ', and hides it' : ''}${channel.isRefusedByAnEmptyAnswer ? ', with an empty answer' : ''}${isAnnounced ? ', with a channel update' : ''}`,
+      async () => {
+        if (!isAnnounced) return
+        if (!channel.isHidden) {
+          await recorded(
+            handleChannelsVisible({ ...discord, channels: [observe(channel)] })
+          )
+
+          return
+        }
+
+        await handleChannelsHidden([channel.discordChannelId])
       }
     )
   }
@@ -455,7 +476,7 @@ async function simulate(seed: number) {
         } catch (error) {
           if (!discord.isDown() && isConnected) throw error
 
-          queue.push(job)
+          enqueue(job)
         }
       }
     )

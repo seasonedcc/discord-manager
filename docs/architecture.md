@@ -400,20 +400,20 @@ skip-reason enum; no shared framework, no shared enums:
 
 - `message_send_requests` / `...reply_targets` / `...retries` / `...deliveries` /
   `...failures` (with a `kind` of `rejected` or `unreachable`) / `...skips` — MCP sends.
-- `backfill_runs` / `backfill_run_progress` / `backfill_run_advances` /
-  `...completions` / `...failures` / `...refusals` / `...unread_reactions` — REST history
-  backfills. An advance names the last message of a page and is written in the transaction
-  that stores the page, so a later run can resume from it. A refusal sits beside the failure
-  of a run that was not allowed to read the history. It tells the sweep and the
-  scheduler that asking again changes nothing, and the reading that the channel is
-  `unavailable` rather than `failed`. Each channel's newest run gives a state, and the
-  reading rolls those states up worst-first into counts, the names of the channels whose
-  newest run failed, the names of those with messages Discord would not list the reactors of,
-  the names of those whose newest run was refused, and how many channels no run has ever
-  visited. A run that stopped at the page limit records a failure that says so, and its
-  channel still reads `running`: the rest of its history is already queued, and the owner has
-  nothing to fix. A channel the sweep leaves alone gets no new run, so its fetched and stored
-  counts and its unread reactions stand until its next real one.
+- `backfill_runs` / `backfill_run_progress` / `backfill_run_advances` / `...completions` /
+  `...failures` / `...refusals` / `...unread_reactions` — REST history backfills. An advance
+  names the last message of a page and is written in the transaction that stores the page, so
+  a later run can resume from it. A refusal sits beside the failure of a run that was not
+  allowed to read the history. It tells the sweep and the scheduler that asking again changes
+  nothing, and the reading that the channel is `unavailable` rather than `failed`. A channel
+  Discord hides gets such a run on the spot, without a request. Each channel's newest run
+  gives a state, and the reading rolls those states up worst-first into counts, the names of
+  the channels whose newest run failed, the names of those with messages Discord would not
+  list the reactors of, the names of those whose newest run was refused, and how many channels
+  no run has ever visited. A run that stopped at the page limit records a failure that says
+  so, and its channel still reads `running`: the rest of its history is already queued, and
+  the owner has nothing to fix. A channel the sweep leaves alone gets no new run, so its
+  fetched and stored counts and its unread reactions stand until its next real one.
 - `backfill_sweeps` / `backfill_sweep_completions` (with `checked_channel_count` and
   `queued_channel_count`) / `backfill_sweep_queued_channels` / `backfill_sweep_failures` —
   asking Discord for the last message in every channel, once per connection, to decide which
@@ -702,17 +702,18 @@ again, discord.js hands over live messages before it raises `shardReady`, so the
 ahead of the new connection. Only the disconnection row marks the gap before them; without it
 they would look like messages from before the gap.
 
-Only these two writes stop the daemon. When the store refuses an identification, a channel
-snapshot or an archiving, the sweep still runs and the next reconnect writes it again.
+The run that marks a channel Discord hides stops the daemon too, for the same reason. No
+other write does. When the store refuses an identification, a channel snapshot or an
+archiving, the sweep still runs and the next reconnect writes it again.
 
-Those same two events are the only ones that record a connection. `clientReady` fires
-alongside `shardReady` on every startup, so listening to both would pair every connection
-row and sweep the whole server twice. A drop is recorded from `shardReconnecting` and
-`shardDisconnect` together: discord.js raises the first for every close it intends to
-retry and the second only for the close codes it never will, so either one alone would
-leave the other's drops unrecorded. `shardError` records nothing — an error that breaks
-the link closes it too and therefore already arrives as one of those two, and an error
-that leaves the link standing is not a drop at all.
+`shardReady` and `shardResume` are the only ones that record a connection. `clientReady` fires
+alongside `shardReady` on every startup, so listening to both would pair every connection row
+and sweep the whole server twice. A drop is recorded from `shardReconnecting` and
+`shardDisconnect` together: discord.js raises the first for every close it intends to retry
+and the second only for the close codes it never will, so either one alone would leave the
+other's drops unrecorded. `shardError` records nothing — an error that breaks the link closes
+it too and therefore already arrives as one of those two, and an error that leaves the link
+standing is not a drop at all.
 
 ### Only channels that hold messages are stored
 
@@ -742,33 +743,47 @@ shares.
 - **Nothing about a hidden channel is stored.** `canBeObserved` guards the startup snapshot,
   the channel and thread listeners and the live messages. A known channel keeps its last
   name, topic and category. One the bot has never seen has no row, so no reader has to leave
-  it out. A hidden category lends its name to no channel.
-- **A known one is still tried, and refused.** Discord's REST listing leaves it out, so every
-  sweep queues it. The history fetcher refuses it by the flag, without a request: what
-  Discord answers there is not documented, and an empty page would read as the end of the
-  history. The channel reads `unavailable`.
+  it out. A hidden category means its name is unknown, not that there is none: its channels
+  keep the category they had.
+- **Hiding a channel marks the gap at once.** The `channelUpdate` that hides a known channel
+  records a refused run for it and for each active thread the gateway lists under it, in one
+  transaction and without asking Discord. The channel reads `unavailable` from that moment,
+  and what is posted meanwhile counts as missed even when access returns before any job has
+  run. A channel whose newest run was already refused gets no second one, because that run
+  marks the same gap. A store that refuses these rows stops the daemon, as it does for a
+  connection: a live message would otherwise hide the gap for good.
+- **Showing a channel queues only what is missing.** A `channelUpdate` for a visible channel
+  records it, with the channels under it when it is a category, and queues a backfill for the
+  channel and each of its active threads that needs one. `threadListSync`, which Discord sends
+  when the bot gains access, does the same for the threads it brings. The store decides, not
+  the state discord.js had before: a sweep's listing can teach the cache about the access
+  first, and the update would then look like any other edit. A channel needs a backfill when
+  its newest run did not complete, when it has none, or when it is a thread unarchived since
+  that run started. A run in progress counts as not completed, because it may have read
+  Discord before the channel was hidden.
+- **No change of visibility starts a sweep.** A category edited for fifty channels queues at
+  most one backfill for each of them and for each of their active threads, and looks up no
+  other channel.
+- **A known one is still tried on every connection, and refused.** Discord's REST listing
+  leaves it out, so every sweep queues it. The history fetcher refuses it by the flag, without
+  a request: what Discord answers there is not documented, and an empty page would read as the
+  end of the history. The channel reads `unavailable`.
 - **A channel the gateway still lists is not gone.** `gatewayStillLists` answers before
   `makeChannelGoneChecker` asks Discord, for the same reason: a removal cannot be taken back,
   and Unknown Channel might be what a hidden channel answers. A thread is vouched for only
   while its channel is hidden: otherwise Discord is asked, because discord.js can remember a
   thread that was deleted while the bot was away.
-- **A change of visibility sweeps at once.** A `channelUpdate` that hides or reveals a channel
-  records what became visible, the channels under a revealed category included, and enqueues
-  the same sweep a connection does. Waiting for the next connection would be a lie either
-  way: a revealed channel would read `running` with nothing working on it, and a hidden one
-  `completed`. A category edited for fifty channels costs a sweep or two, because the
-  scheduler keeps one waiting copy. `threadListSync`, which Discord sends when the bot gains
-  access, brings the active threads the same way.
 - **Stores that already hold the placeholder recover without a write.** Versions before this
   one saved it over the real name. Every reader of a channel's name or category skips
   `nameDiscordGivesHiddenChannels`, so the last real one answers again, and a channel stored
   only under the placeholder drops out until it is revealed. The price is that a channel
   somebody really names `___hidden___` is not listed.
-- **What this cannot see.** The bot learns that access changed from the `channelUpdate`
-  alone, and Discord documents that event for access gained, not for access lost. Should
-  losing a role bring none, the channel reads as it did until the next connection. After a
-  restart discord.js no longer holds the threads of a hidden channel, so one of those is
-  still removed if Discord answers Unknown Channel for it.
+- **What this cannot see.** The bot learns that access changed from the `channelUpdate` alone.
+  Discord documents that event for access gained. For access lost it was observed once, on a
+  real installation, and is not documented. Should it ever not come, the channel reads as it
+  did until the next connection, and what was posted meanwhile stays missing if a live message
+  arrives first. After a restart discord.js no longer holds the threads of a hidden channel,
+  so one of those is still removed if Discord answers Unknown Channel for it.
 
 ### Where a backfill resumes
 
@@ -782,21 +797,22 @@ known to be stored**, derived at query time by `backfillCursorOf` in three steps
    and left it alone. A channel with no completed run was never settled, whatever the sweeps
    said.
 2. **Interrupted.** The first moment since then the bot may have missed something: the
-   earliest connection or disconnection at or after settling, the start of the earliest run
-   Discord refused since then, the earliest unarchiving since then, or settling itself when
-   the link was already down. A refusal and an unarchiving stand for what was posted while
-   the bot could not see the channel, because a live message can arrive before that history
-   does once access returns. An archived thread that had its final run is not tried again,
-   so only its revival can mark the gap. That costs one run for each revived thread.
+   earliest connection or disconnection at or after settling, the start of the earliest
+   refused run since then, the earliest unarchiving since then, or settling itself when the
+   link was already down. A refusal and an unarchiving stand for what was posted while the bot
+   could not see the channel, because a live message can arrive before that history does once
+   access returns. An archived thread that had its final run is not tried again, so only its
+   revival can mark the gap. That costs one run for each revived thread.
 3. **Cursor.** The newer of the newest message stored before the interruption — any stored
    message when there was none — and the furthest message a run has reached since settling.
    A channel never settled has only what its runs reached, or the beginning of its history.
 
 - **A run stopped at the page limit continues by itself.** Its job queues the channel again,
   behind whatever is already waiting, so one sweep finishes a history of any length and the
-  other channels get their turn in between. The next run resumes from the advances of the
-  last one, however many live messages arrived meanwhile. A daemon stopped before that run
-  loses nothing: the newest run never completed, so the next sweep queues the channel.
+  other channels get their turn in between. A channel has one backfill waiting at most,
+  however many events ask for one. The next run resumes from the advances of the last one,
+  however many live messages arrived meanwhile. A daemon stopped before that run loses
+  nothing: the newest run never completed, so the next sweep queues the channel.
 - **A sweep speaks only for channels it could have queued.** A daemon killed between a sweep
   and its runs leaves the queued channels unsettled, because the sweep recorded them. A
   sweep that started while a thread was archived settles nothing there, whether it queued

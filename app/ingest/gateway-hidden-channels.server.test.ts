@@ -162,6 +162,7 @@ function discordHolding(...channels: DiscordChannel[]) {
     const link = { id: 0, status: Status.Ready }
     const asked: string[] = []
     const handling: Promise<unknown>[] = []
+    let whileAnswering: (() => Promise<void>) | undefined
 
     vi.spyOn(client.rest, 'get').mockImplementation(async (route, options) => {
       if (route === Routes.guildChannels(guildId)) {
@@ -189,10 +190,16 @@ function discordHolding(...channels: DiscordChannel[]) {
 
       const after = BigInt(options?.query?.get('after') ?? 0)
 
-      return channel.messageIds
+      const answer = channel.messageIds
         .filter((messageId) => BigInt(messageId) > after)
         .slice(0, Number(options?.query?.get('limit')))
         .map((messageId) => messageIn(channel, messageId))
+      const happen = whileAnswering
+
+      whileAnswering = undefined
+      await happen?.()
+
+      return answer
     })
 
     const listen = client.on.bind(client)
@@ -218,10 +225,14 @@ function discordHolding(...channels: DiscordChannel[]) {
       await waitForTheStoreClockToTick()
     }
 
-    async function dispatch(type: GatewayDispatchEvents, data: unknown) {
+    function deliver(type: GatewayDispatchEvents, data: unknown) {
       const packets = client.ws as unknown as PacketHandler
 
       packets.handlePacket({ d: data, t: type }, link)
+    }
+
+    async function dispatch(type: GatewayDispatchEvents, data: unknown) {
+      deliver(type, data)
       await settle()
     }
 
@@ -288,6 +299,16 @@ function discordHolding(...channels: DiscordChannel[]) {
         channel.isHidden = true
         await announce(channel)
       },
+      hideRevealAndPostAtOnce: async (channel: DiscordChannel) => {
+        const update = GatewayDispatchEvents.ChannelUpdate
+
+        channel.isHidden = true
+        deliver(update, gatewayPayloadOf(channel))
+        channel.messageIds.push(nextSnowflake())
+        channel.isHidden = false
+        deliver(update, gatewayPayloadOf(channel))
+        await post(channel)
+      },
       post,
       reveal: async (channel: DiscordChannel) => {
         channel.isHidden = false
@@ -307,6 +328,9 @@ function discordHolding(...channels: DiscordChannel[]) {
         })
       },
       transports,
+      whileDiscordAnswersTheNextPage: (happen: () => Promise<void>) => {
+        whileAnswering = happen
+      },
     }
   }
 
@@ -396,6 +420,43 @@ function categoriesStoredFor({ id }: DiscordChannel) {
     .select('channelCategoryChanges.category')
     .where('channels.discordChannelId', '=', id)
     .execute()
+}
+
+async function outcomesOfRunsOn({ id }: DiscordChannel) {
+  const runs = await db()
+    .selectFrom('backfillRuns')
+    .innerJoin('channels', 'channels.id', 'backfillRuns.channelId')
+    .leftJoin(
+      'backfillRunCompletions as completions',
+      'completions.backfillRunId',
+      'backfillRuns.id'
+    )
+    .leftJoin(
+      'backfillRunFailures as failures',
+      'failures.backfillRunId',
+      'backfillRuns.id'
+    )
+    .leftJoin(
+      'backfillRunRefusals as refusals',
+      'refusals.backfillRunId',
+      'backfillRuns.id'
+    )
+    .select([
+      'completions.id as completionId',
+      'failures.id as failureId',
+      'refusals.id as refusalId',
+    ])
+    .where('channels.discordChannelId', '=', id)
+    .orderBy('backfillRuns.createdAt', 'asc')
+    .orderBy('backfillRuns.id', 'asc')
+    .execute()
+
+  return runs.map(({ completionId, failureId, refusalId }) => {
+    if (completionId) return 'completed'
+    if (refusalId && failureId) return 'refused'
+
+    return failureId ? 'failed' : 'unfinished'
+  })
 }
 
 async function countSweeps() {
@@ -691,21 +752,296 @@ describe('registerGatewayListeners', () => {
     }
   )
 
-  it('does not look for missed messages when a channel is only renamed', async () => {
+  it('reads a channel as unavailable the moment Discord hides it, without a sweep or a question to Discord', async () => {
+    const known = aChannel()
+    const thread = aThreadOf(known)
+    const finished = aThreadOf(known)
     const open = aChannel()
-    const bot = await discordHolding(open).startTheBot()
+    const bot = await discordHolding(
+      open,
+      aThreadOf(open),
+      known,
+      thread,
+      finished
+    ).startTheBot()
 
+    await bot.connect()
+    await bot.archive(finished)
+    await runEveryJob()
+
+    const sweeps = await countSweeps()
+
+    bot.asked.length = 0
+    await bot.hide(known)
+
+    expect(await readBackfill()).toMatchObject({
+      channels: { completed: 3, unavailable: 2 },
+      status: 'unavailable',
+    })
+    expect((await readBackfill()).unavailableChannelNames.sort()).toEqual(
+      [known.name, thread.name].sort()
+    )
+
+    await bot.announce(known)
+    await bot.announce(known)
+    await runEveryJob()
+
+    expect(await outcomesOfRunsOn(known)).toEqual(['completed', 'refused'])
+    expect(await outcomesOfRunsOn(thread)).toEqual(['completed', 'refused'])
+    expect(await outcomesOfRunsOn(finished)).toEqual(['completed'])
+    expect(await countSweeps()).toBe(sweeps)
+    expect(bot.asked).toEqual([])
+  })
+
+  it('brings back what was missed when access returns before anything has run', async () => {
+    const known = aChannel()
+    const bot = await discordHolding(known).startTheBot()
+
+    await bot.connect()
+    await runEveryJob()
+    await bot.hide(known)
+    known.messageIds.push(nextSnowflake())
+    await bot.reveal(known)
+    await bot.post(known)
+    await runEveryJob()
+
+    expect(await readMessagesOf(known)).toMatchObject({
+      messageIds: known.messageIds,
+    })
+    expect(await readBackfill()).toMatchObject({ status: 'completed' })
+  })
+
+  it('brings back what was missed when hiding, revealing and a message arrive together', async () => {
+    const known = aChannel()
+    const bot = await discordHolding(known).startTheBot()
+
+    await bot.connect()
+    await runEveryJob()
+    await bot.hideRevealAndPostAtOnce(known)
+    await runEveryJob()
+
+    expect(await readMessagesOf(known)).toMatchObject({
+      messageIds: known.messageIds,
+    })
+    expect(await readBackfill()).toMatchObject({ status: 'completed' })
+  })
+
+  it('brings back what was missed when a backfill was running all along', async () => {
+    const known = aChannel()
+    const bot = await discordHolding(known).startTheBot()
+
+    await bot.connect()
+    bot.whileDiscordAnswersTheNextPage(async () => {
+      await bot.hide(known)
+      known.messageIds.push(nextSnowflake())
+      await bot.reveal(known)
+      await bot.post(known)
+    })
+    await runEveryJob()
+
+    expect(await outcomesOfRunsOn(known)).toEqual([
+      'completed',
+      'refused',
+      'completed',
+    ])
+    expect(await readMessagesOf(known)).toMatchObject({
+      messageIds: known.messageIds,
+    })
+    expect(await readBackfill()).toMatchObject({ status: 'completed' })
+  })
+
+  it.each([{ hidden: 'while it waits' }, { hidden: 'when it starts' }])(
+    'brings back what was missed when a backfill was already queued and the channel is hidden again $hidden',
+    async ({ hidden }) => {
+      const known = aChannel()
+      const bot = await discordHolding(known).startTheBot()
+
+      await bot.connect()
+      await runEveryJob()
+      await bot.hide(known)
+      await bot.reveal(known)
+      await bot.hide(known)
+      known.messageIds.push(nextSnowflake())
+
+      if (hidden === 'when it starts') await runEveryJob()
+
+      await bot.reveal(known)
+      await bot.post(known)
+      await runEveryJob()
+
+      expect(await readMessagesOf(known)).toMatchObject({
+        messageIds: known.messageIds,
+      })
+      expect(await readBackfill()).toMatchObject({ status: 'completed' })
+    }
+  )
+
+  it.each([{ seen: 'has never seen' }, { seen: 'used to see' }])(
+    'fetches the history of a channel the bot $seen even when a sweep learns of the access first',
+    async ({ seen }) => {
+      const channel = aChannel({ isHidden: seen === 'has never seen' })
+      const bot = await discordHolding(aChannel(), channel).startTheBot()
+
+      await bot.connect()
+      await runEveryJob()
+
+      if (seen === 'used to see') await bot.hide(channel)
+
+      channel.messageIds.push(nextSnowflake())
+      channel.isHidden = false
+      await bot.transports.fetchLastMessageIds()
+      await bot.reveal(channel)
+      await bot.post(channel)
+      await runEveryJob()
+
+      expect(await readMessagesOf(channel)).toEqual({
+        channelNames: [channel.name],
+        messageIds: channel.messageIds,
+      })
+      expect(await readBackfill()).toMatchObject({
+        channels: { completed: 2 },
+        neverRanChannelCount: 0,
+        status: 'completed',
+      })
+    }
+  )
+
+  it('backfills what was revealed once, however many updates announce it, and nothing else', async () => {
+    const secret = aChannel({ isHidden: true })
+    const thread = aThreadOf(secret)
+    const lost = aChannel()
+    const refusedThread = aThreadOf(lost)
+    const bot = await discordHolding(
+      aChannel(),
+      secret,
+      thread,
+      lost,
+      refusedThread
+    ).startTheBot()
+
+    await bot.connect()
+    await runEveryJob()
+    await bot.hide(lost)
+    await bot.archive(refusedThread)
     await bot.connect()
     await runEveryJob()
 
     const sweeps = await countSweeps()
 
+    bot.asked.length = 0
+    await bot.reveal(secret)
+    await bot.syncThreadsOf(secret)
+    await bot.announce(secret)
+    await bot.syncThreadsOf(secret)
+    await runEveryJob()
+
+    expect(await outcomesOfRunsOn(secret)).toEqual(['completed'])
+    expect(await outcomesOfRunsOn(thread)).toEqual(['completed'])
+    expect(await countSweeps()).toBe(sweeps)
+    expect(
+      bot.asked.filter(
+        (route) => !route.includes(secret.id) && !route.includes(thread.id)
+      )
+    ).toEqual([])
+  })
+
+  it('keeps one more backfill waiting at most when a channel is edited during its first one', async () => {
+    const secret = aChannel({ isHidden: true })
+    const bot = await discordHolding(secret).startTheBot()
+
+    await bot.connect()
+    await runEveryJob()
+    await bot.reveal(secret)
+    bot.whileDiscordAnswersTheNextPage(async () => {
+      await bot.announce(secret)
+      await bot.announce(secret)
+      await bot.announce(secret)
+    })
+    await runEveryJob()
+
+    expect(await outcomesOfRunsOn(secret)).toEqual(['completed', 'completed'])
+  })
+
+  it('asks Discord nothing when a channel that is not missing anything is edited', async () => {
+    const open = aChannel()
+    const thread = aThreadOf(open)
+    const bot = await discordHolding(open, thread).startTheBot()
+
+    await bot.connect()
+    await runEveryJob()
+
     open.name = `renamed-${open.id}`
     await bot.announce(open)
     await runEveryJob()
 
-    expect(await listedNames()).toEqual([open.name])
-    expect(await countSweeps()).toBe(sweeps)
+    expect(await listedNames()).toEqual([open.name, thread.name].sort())
+    expect(await outcomesOfRunsOn(open)).toEqual(['completed'])
+    expect(await outcomesOfRunsOn(thread)).toEqual(['completed'])
+  })
+
+  it('brings back at once what an archived thread missed when it is active again by the time access returns', async () => {
+    const known = aChannel()
+    const thread = aThreadOf(known)
+    const bot = await discordHolding(known, thread).startTheBot()
+
+    await bot.connect()
+    await bot.archive(thread)
+    await runEveryJob()
+    await bot.hide(known)
+
+    thread.isArchived = false
+    thread.messageIds.push(nextSnowflake())
+    await bot.reveal(known)
+    await bot.syncThreadsOf(known)
+    await runEveryJob()
+
+    expect(await readMessagesOf(thread)).toMatchObject({
+      messageIds: thread.messageIds,
+    })
+  })
+
+  it('keeps the threads of a forum Discord hides, and brings them back with it', async () => {
+    const forum = aChannel({ messageIds: [], type: ChannelType.GuildForum })
+    const thread = aThreadOf(forum)
+    const bot = await discordHolding(aChannel(), forum, thread).startTheBot()
+
+    await bot.connect()
+    await runEveryJob()
+    await bot.hide(forum)
+
+    expect(await readBackfill()).toMatchObject({
+      unavailableChannelNames: [thread.name],
+    })
+
+    thread.messageIds.push(nextSnowflake())
+    await bot.reveal(forum)
+    await runEveryJob()
+
+    expect(await readMessagesOf(thread)).toMatchObject({
+      messageIds: thread.messageIds,
+    })
+    expect(await readBackfill()).toMatchObject({ status: 'completed' })
+  })
+
+  it('keeps the category of a channel when the category is hidden first', async () => {
+    const category = aCategory()
+    const known = aChannel({ parentId: category.id })
+    const open = aChannel({ parentId: category.id })
+    const bot = await discordHolding(category, known, open).startTheBot()
+
+    await bot.connect()
+    await bot.hide(category)
+    await bot.announce(open)
+    await bot.post(open)
+    await bot.hide(known)
+
+    expect(await categoryOf(open)).toBe(category.name)
+    expect(await categoryOf(known)).toBe(category.name)
+
+    open.parentId = undefined
+    await bot.announce(open)
+
+    expect(await categoryOf(open)).toBeUndefined()
   })
 
   it('does nothing when another server hides a channel or shows it', async () => {
@@ -715,14 +1051,11 @@ describe('registerGatewayListeners', () => {
     await bot.connect()
     await runEveryJob()
     discordHolding()
-
-    const sweeps = await countSweeps()
-
     await bot.hide(elsewhere)
     await bot.reveal(elsewhere)
     await runEveryJob()
 
-    expect(await countSweeps()).toBe(sweeps)
+    expect(await outcomesOfRunsOn(elsewhere)).toEqual(['completed'])
   })
 
   it('gives a channel an earlier version renamed to the placeholder its name back, before and after it connects', async () => {

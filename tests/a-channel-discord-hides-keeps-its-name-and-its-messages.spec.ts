@@ -13,7 +13,9 @@ type ChannelList = {
   channels: { channelId: string; name: string; topic?: string }[]
 }
 
-type CatchUp = { messages: { channelName: string; messageId: string }[] }
+type CatchUp = {
+  messages: { channelName: string; content: string; messageId: string }[]
+}
 
 test('a channel Discord hides keeps its name and its messages', async () => {
   const { clock, members } = fixtures()
@@ -67,9 +69,36 @@ test('a channel Discord hides keeps its name and its messages', async () => {
   })
 
   await feed.hideFromTheBot(inDiscord)
-  await feed.backfillChannel({ channel, history: [], refusedByDiscord: true })
 
   assert.deepEqual(await readChannel(), { ...readable, unavailable: true })
+
+  const missed = feed.draftHistory({
+    author: members.omar,
+    content: `Corrected the last row. — ${randomUUID()}`,
+    discordCreatedAt: clock.at(27),
+  })
+
+  await feed.showToTheBot(inDiscord)
+
+  const next = await feed.postMessage({
+    author: members.priya,
+    channel,
+    content: `Thanks, that reads right. — ${randomUUID()}`,
+    discordCreatedAt: clock.at(28),
+  })
+
+  await feed.backfillChannel({ channel, history: [missed] })
+
+  const { messages: caughtUp } = await session.call<CatchUp>(
+    'messages_catch_up',
+    { channelId: channel.id, since: clock.anchor }
+  )
+
+  assert.deepEqual(
+    caughtUp.map(({ content }) => content),
+    [said.content, missed.content, next.content]
+  )
+  assert.equal((await readChannel()).unavailable, false)
 
   await feed.loseChannel(channel)
 })

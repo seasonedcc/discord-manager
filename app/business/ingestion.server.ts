@@ -61,10 +61,15 @@ const observedAuthorSchema = z.object({
 const observedChannelSchema = z.object({
   category: z.string().optional(),
   discordChannelId: z.string().min(1),
+  isCategoryHidden: z.boolean().default(false),
   isThread: z.boolean(),
   name: z.string().min(1),
   position: z.number().int().optional(),
   topic: z.string().optional(),
+})
+
+const listChannelsMissingHistorySchema = z.object({
+  discordChannelIds: z.array(z.string().min(1)),
 })
 
 const reconcileThreadArchivingsSchema = z.object({
@@ -93,6 +98,10 @@ const recordGatewayHeartbeatSchema = z.object({})
 
 const recordGatewayIdentificationSchema = z.object({
   botDiscordUserId: z.string().min(1),
+})
+
+const recordHiddenChannelsSchema = z.object({
+  discordChannelIds: z.array(z.string().min(1)),
 })
 
 const recordIncomingMessageSchema = z.object({
@@ -367,7 +376,9 @@ async function findOrCreateChannel(
   }
 
   await recordChannelTopic(trx, record.id, channel.topic)
-  await recordChannelCategory(trx, record.id, channel.category)
+  if (!channel.isCategoryHidden) {
+    await recordChannelCategory(trx, record.id, channel.category)
+  }
   await recordChannelPosition(trx, record.id, channel.position)
 
   return record
@@ -1773,6 +1784,111 @@ function newestBackfillRunOf(eb: ExpressionBuilder<DB, 'channels'>) {
     .limit(1)
 }
 
+function ingestedChannelsAmong(
+  database: Kysely<DB>,
+  discordChannelIds: string[],
+  guildId: string
+) {
+  return database
+    .selectFrom('channels')
+    .innerJoin('guilds', 'guilds.id', 'channels.guildId')
+    .select('channels.id')
+    .where('channels.discordChannelId', 'in', discordChannelIds)
+    .where('guilds.discordGuildId', '=', guildId)
+    .where(isNotRemoved)
+}
+
+const listChannelsMissingHistory = applySchema(
+  listChannelsMissingHistorySchema,
+  ingestionContextSchema
+)(
+  async ({ discordChannelIds }, context) =>
+    await ingestedChannelsAmong(db(), discordChannelIds, context.owner.guildId)
+      .where((eb) =>
+        eb.not(
+          eb.exists(
+            eb
+              .selectFrom('backfillRuns')
+              .select('backfillRuns.id')
+              .where('backfillRuns.id', '=', newestBackfillRunOf(eb))
+              .where(runCompleted)
+              .where((run) =>
+                run.not(
+                  run.exists(
+                    run
+                      .selectFrom('channelUnarchivings')
+                      .select('channelUnarchivings.id')
+                      .whereRef(
+                        'channelUnarchivings.channelId',
+                        '=',
+                        'backfillRuns.channelId'
+                      )
+                      .whereRef(
+                        'channelUnarchivings.createdAt',
+                        '>=',
+                        'backfillRuns.createdAt'
+                      )
+                  )
+                )
+              )
+          )
+        )
+      )
+      .execute()
+)
+
+const recordHiddenChannels = applySchema(
+  recordHiddenChannelsSchema,
+  ingestionContextSchema
+)(
+  async ({ discordChannelIds }, context) =>
+    await db()
+      .transaction()
+      .execute(async (trx) => {
+        const channels = await ingestedChannelsAmong(
+          trx,
+          discordChannelIds,
+          context.owner.guildId
+        )
+          .where((eb) =>
+            eb.not(
+              eb.exists(
+                eb
+                  .selectFrom('backfillRuns')
+                  .select('backfillRuns.id')
+                  .where('backfillRuns.id', '=', newestBackfillRunOf(eb))
+                  .where(runWasRefused)
+              )
+            )
+          )
+          .execute()
+        const runs = channels.map((channel) => ({
+          channelId: channel.id,
+          id: newId(),
+        }))
+
+        if (runs.length === 0) return { channelIds: [] }
+
+        await trx.insertInto('backfillRuns').values(runs).execute()
+        await trx
+          .insertInto('backfillRunFailures')
+          .values(
+            runs.map((run) => ({
+              backfillRunId: run.id,
+              errorMessage: 'Discord hid the channel from the bot',
+              id: newId(),
+            }))
+          )
+          .execute()
+        await trx
+          .insertInto('backfillRunRefusals')
+          .values(runs.map((run) => ({ backfillRunId: run.id, id: newId() })))
+          .execute()
+
+        return { channelIds: runs.map((run) => run.channelId) }
+      })
+)
+
 function upToDateChannelsAmong(lastMessageIds: ChannelLastMessageId[]) {
   return db()
     .selectFrom(
@@ -1952,7 +2068,8 @@ const backfillChannel = makeJob(
     if (outcome === 'stopped_at_the_page_limit') {
       backfillChannel.enqueue({ channelId, fetchChannelHistory, isChannelGone })
     }
-  }
+  },
+  { dedupe: ({ channelId }) => channelId }
 )
 
 const recordRemovalsOfGoneThreads = makeJob(
@@ -2021,6 +2138,8 @@ export {
   backfillIngestedChannels,
   listBackfillableChannels,
   listBackfillableChannelsSchema,
+  listChannelsMissingHistory,
+  listChannelsMissingHistorySchema,
   listRefusedArchivedThreads,
   listRefusedArchivedThreadsSchema,
   reconcileThreadArchivings,
@@ -2043,6 +2162,8 @@ export {
   recordGatewayHeartbeatSchema,
   recordGatewayIdentification,
   recordGatewayIdentificationSchema,
+  recordHiddenChannels,
+  recordHiddenChannelsSchema,
   recordIncomingMessage,
   recordIncomingMessageSchema,
   recordMessageDeletion,

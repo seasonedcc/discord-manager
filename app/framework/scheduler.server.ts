@@ -2,14 +2,14 @@ import { getOrSetGlobal } from './globals'
 
 type JobRun<Payload> = (payload: Payload) => Promise<void>
 
-type JobOptions = {
-  dedupe?: boolean
+type JobOptions<Payload> = {
+  dedupe?: boolean | ((payload: Payload) => string)
   maxAttempts?: number
   retryDelayMs?: number
 }
 
 type Job<Payload> = {
-  dedupe: boolean
+  dedupe: NonNullable<JobOptions<Payload>['dedupe']>
   enqueue: (payload: Payload) => void
   jobName: string
   maxAttempts: number
@@ -32,7 +32,7 @@ type RegisteredJob = {
 
 type QueuedTask = {
   attempt: number
-  dedupe: boolean
+  dedupeKey?: string
   invoke: () => Promise<void>
   jobName: string
   maxAttempts: number
@@ -52,6 +52,17 @@ function createSchedulerQueue() {
   let draining = false
   let drainPromise = Promise.resolve()
 
+  function push(task: QueuedTask) {
+    const isWaiting = pending.some(
+      ({ dedupeKey, jobName }) =>
+        jobName === task.jobName && dedupeKey === task.dedupeKey
+    )
+
+    if (task.dedupeKey !== undefined && isWaiting) return
+
+    pending.push(task)
+  }
+
   async function drain() {
     try {
       while (started && pending.length > 0) {
@@ -70,7 +81,7 @@ function createSchedulerQueue() {
           }
 
           await wait(task.retryDelayMs * 2 ** (task.attempt - 1))
-          pending.push({ ...task, attempt: task.attempt + 1 })
+          push({ ...task, attempt: task.attempt + 1 })
         }
       }
     } finally {
@@ -87,11 +98,7 @@ function createSchedulerQueue() {
 
   return {
     enqueue(task: Omit<QueuedTask, 'attempt'>) {
-      const waiting = pending.some(({ jobName }) => jobName === task.jobName)
-
-      if (task.dedupe && waiting) return
-
-      pending.push({ ...task, attempt: 1 })
+      push({ ...task, attempt: 1 })
       kick()
     },
     start() {
@@ -111,17 +118,23 @@ const schedulerQueue = () =>
 function makeJob<Payload>(
   jobName: string,
   run: JobRun<Payload>,
-  options: JobOptions = {}
+  options: JobOptions<Payload> = {}
 ): Job<Payload> {
   const dedupe = options.dedupe ?? false
   const maxAttempts = options.maxAttempts ?? defaultMaxAttempts
   const retryDelayMs = options.retryDelayMs ?? defaultRetryDelayMs
 
+  function dedupeKeyOf(payload: Payload) {
+    if (typeof dedupe === 'function') return dedupe(payload)
+
+    return dedupe ? jobName : undefined
+  }
+
   return {
     dedupe,
     enqueue: (payload) =>
       schedulerQueue().enqueue({
-        dedupe,
+        dedupeKey: dedupeKeyOf(payload),
         invoke: () => run(payload),
         jobName,
         maxAttempts,
@@ -138,7 +151,7 @@ function makeCronJob(
   jobName: string,
   intervalMs: number,
   run: () => Promise<void>,
-  options: JobOptions = {}
+  options: JobOptions<void> = {}
 ): CronJob<void> {
   const job = makeJob<void>(jobName, run, options)
 

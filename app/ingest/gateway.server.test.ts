@@ -50,6 +50,7 @@ import {
   type ObservedMessage,
   handleChannelRemoval,
   handleChannelSnapshot,
+  handleChannelsHidden,
   handleGatewayConnected,
   handleGatewayDisconnected,
   handleGatewayHeartbeat,
@@ -2273,6 +2274,36 @@ describe('registerGatewayListeners', () => {
     expect(await removalsOf(remembered)).toHaveLength(1)
     expect(await removalsOf(elsewhere)).toHaveLength(0)
   })
+
+  it.each(['backfill_runs', 'backfill_run_failures', 'backfill_run_refusals'])(
+    'stops the daemon, with nothing half recorded, when the store refuses the %s row of a channel Discord hid',
+    async (table) => {
+      const guild = await configuredGuild()
+      const known = await createChannel({ guildId: guild.id })
+      const daemon = stoppableDaemon()
+
+      await whileTheStoreRefuses(table, async () => {
+        await expect(
+          handleChannelsHidden([known.discordChannelId])
+        ).rejects.toThrow(daemonStopped)
+      })
+
+      expect(daemon.exit).toHaveBeenCalledWith(1)
+      expect(daemon.report).toHaveBeenCalledWith(
+        expect.stringMatching(/^Discord hid a channel from the bot, but/),
+        expect.any(Error)
+      )
+      expect(
+        await db()
+          .selectFrom('backfillRuns')
+          .select('id')
+          .where('channelId', '=', known.id)
+          .execute()
+      ).toEqual([])
+
+      daemon.restore()
+    }
+  )
 
   it.each([Events.ChannelCreate, Events.ChannelUpdate])(
     'stores what holds messages of its own, and nothing else, when %s announces it',

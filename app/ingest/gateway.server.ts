@@ -4,7 +4,6 @@ import type {
   Client,
   Emoji,
   GatewayThreadDeleteDispatchData,
-  Guild,
   GuildBasedChannel,
   GuildTextBasedChannel,
   Message,
@@ -12,6 +11,7 @@ import type {
   PartialMessage,
 } from 'discord.js'
 import {
+  ChannelType,
   DiscordAPIError,
   Events,
   GatewayDispatchEvents,
@@ -32,7 +32,9 @@ import {
   gatewayHeartbeatIntervalMinutes,
 } from '~/business/ingestion.common'
 import {
+  backfillChannel,
   backfillIngestedChannels,
+  listChannelsMissingHistory,
   reconcileThreadArchivings,
   recordChannelArchiving,
   recordChannelRemoval,
@@ -43,6 +45,7 @@ import {
   recordGatewayDisconnection,
   recordGatewayHeartbeat,
   recordGatewayIdentification,
+  recordHiddenChannels,
   recordIncomingMessage,
   type recordIncomingMessageSchema,
   recordMessageDeletion,
@@ -331,6 +334,38 @@ async function recordedOrStopTheDaemon<Recorded>(
   return result.data
 }
 
+async function handleChannelsHidden(discordChannelIds: string[]) {
+  return await recordedOrStopTheDaemon(
+    'Discord hid a channel from the bot',
+    recordHiddenChannels({ discordChannelIds }, ownerContext())
+  )
+}
+
+async function handleChannelsVisible({
+  channels,
+  fetchChannelHistory,
+  isChannelGone,
+}: {
+  channels: ObservedChannel[]
+  fetchChannelHistory: FetchChannelHistory
+  isChannelGone: IsChannelGone
+}) {
+  for (const channel of channels) await handleChannelSnapshot(channel)
+
+  const missingHistory = await listChannelsMissingHistory(
+    { discordChannelIds: channels.map((channel) => channel.discordChannelId) },
+    ownerContext()
+  )
+
+  if (missingHistory.success) {
+    for (const { id: channelId } of missingHistory.data) {
+      backfillChannel.enqueue({ channelId, fetchChannelHistory, isChannelGone })
+    }
+  }
+
+  return missingHistory
+}
+
 async function handleGatewayConnected({
   botDiscordUserId,
   fetchActiveThreadDiscordChannelIds,
@@ -580,14 +615,22 @@ function observeChannel(channel: GuildBasedChannel): ObservedChannel {
   return {
     archived:
       'archived' in channel ? (channel.archived ?? undefined) : undefined,
-    category: parent && !isHiddenFromTheBot(parent) ? parent.name : undefined,
+    category: parent?.name,
     discordChannelId: channel.id,
     discordGuildId: channel.guildId,
+    isCategoryHidden: parent !== null && isHiddenFromTheBot(parent),
     isThread: channel.isThread(),
     name: channel.name,
     position: 'position' in channel ? channel.position : undefined,
     topic: 'topic' in channel ? (channel.topic ?? undefined) : undefined,
   }
+}
+
+function activeThreadsOf({ guild, id }: GuildBasedChannel) {
+  return guild.channels.cache.filter(
+    (channel) =>
+      channel.isThread() && !channel.archived && channel.parentId === id
+  )
 }
 
 function observableChannels(client: Client): ObservedChannel[] {
@@ -645,17 +688,10 @@ function registerGatewayListeners(
     return await handleChannelSnapshot(observeChannel(channel))
   }
 
-  async function catchUpWith(
-    guild: Guild,
-    channels: ReadonlyMap<string, GuildBasedChannel>
-  ) {
-    if (!belongsToTheOwnersGuild(guild.id)) return
-
-    for (const channel of channels.values()) await snapshot(channel)
-
-    backfillIngestedChannels.enqueue({
+  async function catchUpWith(channels: GuildBasedChannel[]) {
+    return await handleChannelsVisible({
+      channels: channels.filter(canBeObserved).map(observeChannel),
       fetchChannelHistory,
-      fetchLastMessageIds,
       isChannelGone,
     })
   }
@@ -755,23 +791,22 @@ function registerGatewayListeners(
 
   client.on(Events.ChannelCreate, snapshot)
 
-  client.on(Events.ChannelUpdate, async (oldChannel, newChannel) => {
-    if (oldChannel.isDMBased() || newChannel.isDMBased()) return
+  client.on(Events.ChannelUpdate, async (_oldChannel, channel) => {
+    if (channel.isDMBased()) return
 
-    if (isHiddenFromTheBot(oldChannel) === isHiddenFromTheBot(newChannel)) {
-      await snapshot(newChannel)
+    const withThreads = [channel, ...activeThreadsOf(channel).values()]
+
+    if (isHiddenFromTheBot(channel)) {
+      await handleChannelsHidden(withThreads.map(({ id }) => id))
 
       return
     }
 
-    const { guild, id } = newChannel
+    if (channel.type === ChannelType.GuildCategory) {
+      for (const child of channel.children.cache.values()) await snapshot(child)
+    }
 
-    await catchUpWith(
-      guild,
-      guild.channels.cache.filter(
-        (channel) => channel.id === id || channel.parentId === id
-      )
-    )
+    await catchUpWith(withThreads)
   })
 
   client.on(Events.ChannelDelete, async (channel) => {
@@ -786,8 +821,8 @@ function registerGatewayListeners(
     await snapshot(newThread)
   })
 
-  client.on(Events.ThreadListSync, async (threads, guild) => {
-    await catchUpWith(guild, threads)
+  client.on(Events.ThreadListSync, async (threads) => {
+    await catchUpWith([...threads.values()])
   })
 
   client.ws.on(
@@ -804,6 +839,8 @@ function registerGatewayListeners(
 export {
   handleChannelRemoval,
   handleChannelSnapshot,
+  handleChannelsHidden,
+  handleChannelsVisible,
   handleGatewayConnected,
   handleGatewayDisconnected,
   handleGatewayHeartbeat,
