@@ -8,10 +8,12 @@ import {
   ChannelHistoryRefusedError,
   type FetchChannelHistory,
   type FetchLastMessageIds,
+  type IsChannelGone,
 } from '~/business/ingestion.common'
 import {
   backfillChannel,
   backfillIngestedChannels,
+  recordRemovalsOfGoneThreads,
 } from '~/business/ingestion.server'
 import { afterEach, db, describe, expect, it } from '~/test/prelude'
 import { waitForTheStoreClockToTick } from '~/test/store-clock'
@@ -157,16 +159,22 @@ function simulateDiscord(events: string[]) {
     answersLeft -= 1
   }
 
-  const fetchChannelHistory: FetchChannelHistory = async ({
-    afterDiscordMessageId,
-    discordChannelId,
-    limit,
-  }) => {
+  function channelUnder(discordChannelId: string) {
     const channel = channels.find(
       (candidate) => candidate.discordChannelId === discordChannelId
     )
 
     if (!channel) throw new Error('Discord never had that channel')
+
+    return channel
+  }
+
+  const fetchChannelHistory: FetchChannelHistory = async ({
+    afterDiscordMessageId,
+    discordChannelId,
+    limit,
+  }) => {
+    const channel = channelUnder(discordChannelId)
 
     events.push(`  asks for ${channel.name} after ${afterDiscordMessageId}`)
     answer()
@@ -183,6 +191,13 @@ function simulateDiscord(events: string[]) {
           BigInt(discordMessageId) > BigInt(afterDiscordMessageId)
       )
       .slice(0, limit)
+  }
+
+  const isChannelGone: IsChannelGone = async (discordChannelId) => {
+    events.push(`  asks if ${channelUnder(discordChannelId).name} still exists`)
+    answer()
+
+    return false
   }
 
   const fetchLastMessageIds: FetchLastMessageIds = async () => {
@@ -204,6 +219,7 @@ function simulateDiscord(events: string[]) {
     goDownAfter: (answers: number) => {
       answersLeft = answers
     },
+    isChannelGone,
     isDown: () => answersLeft === 0,
     observeChannels: () => channels.filter(isActive).map(observe),
     threads,
@@ -223,6 +239,7 @@ async function simulate(seed: number) {
   let isRunning = false
   let isConnected = false
   let queue: QueuedJob[] = []
+  let lookUpGoneThreads: QueuedJob['run'] | undefined
 
   vi.stubEnv('DISCORD_GUILD_ID', nextSnowflake())
   vi.spyOn(backfillIngestedChannels, 'enqueue').mockImplementation((sweep) => {
@@ -236,6 +253,12 @@ async function simulate(seed: number) {
   vi.spyOn(backfillChannel, 'enqueue').mockImplementation((backfill) => {
     queue.push({ isSweep: false, run: () => backfillChannel.run(backfill) })
   })
+
+  vi.spyOn(recordRemovalsOfGoneThreads, 'enqueue').mockImplementation(
+    (lookup) => {
+      lookUpGoneThreads = () => recordRemovalsOfGoneThreads.run(lookup)
+    }
+  )
 
   async function happen(event: string, act = async () => {}) {
     events.push(event)
@@ -341,6 +364,13 @@ async function simulate(seed: number) {
       async () => {
         try {
           await job.run()
+
+          while (lookUpGoneThreads) {
+            const lookUp = lookUpGoneThreads
+
+            lookUpGoneThreads = undefined
+            await lookUp()
+          }
         } catch (error) {
           if (!discord.isDown()) throw error
 
