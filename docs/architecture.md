@@ -403,8 +403,8 @@ skip-reason enum; no shared framework, no shared enums:
   advance names the last message of a page and is written in the transaction that stores
   the page, so a later run can resume from it. Each channel's newest run gives a state,
   and the reading rolls those states up worst-first into counts, the names of the channels
-  whose newest run failed, the names of those whose newest run stored messages Discord
-  would not list the reactors of, and how many channels no run has ever visited. A run that
+  whose newest run failed, the names of those with messages Discord would not list the
+  reactors of, and how many channels no run has ever visited. A run that
   stopped at the page limit records a failure that says so, and its channel still reads
   `running`: the rest of its history is already queued, and the owner has nothing to fix. A
   channel the sweep leaves alone gets no new run, so its fetched and stored counts and its
@@ -683,7 +683,12 @@ sweeps. Two details keep a message from slipping in before the exit:
 - **The connection is the first write queued.** The store has one connection to SQLite, so a
   message that arrives with the connecting packet waits behind it.
 
-Only this write stops the daemon. When the store refuses an identification, a channel
+A refused disconnection stops the daemon the same way. When a running daemon has to identify
+again, discord.js hands over live messages before it raises `shardReady`, so they are stored
+ahead of the new connection. Only the disconnection row marks the gap before them; without it
+they would look like messages from before the gap.
+
+Only these two writes stop the daemon. When the store refuses an identification, a channel
 snapshot or an archiving, the sweep still runs and the next reconnect writes it again.
 
 Those same two events are the only ones that record a connection. `clientReady` fires
@@ -790,21 +795,31 @@ bot ever saw. `channel_archivings` / `channel_unarchivings` carry that signal:
   It runs before the sweep is enqueued. A failed fetch degrades to the old behavior — the
   connection is still recorded, the sweep still runs, and nothing is marked archived.
 - `listBackfillableChannels` leaves a channel out only when its latest archived-pair event is
-  an archiving **and** a `backfill_runs` row for that channel is newer than that archiving.
-  The sweep chooses among the channels that rule keeps.
+  an archiving **and** a run that started after that archiving completed. The sweep chooses
+  among the channels that rule keeps.
 
-That last rule is what keeps the change lossless. A thread that archives — whether observed
-live or discovered by reconciliation after downtime — is backfilled exactly once more, which
-is what collects the messages posted just before it went quiet, and drops out of every later
-sweep. The listing holds only active threads, so an archived one is missing from it and
-always gets that final run. A revived thread re-enters the sweep and its gap is filled, even
-when a live message reached it while the sweeps were still leaving it out. A
-thread that was never archived is always a candidate. At a millisecond tie the thread is
-backfilled again, which costs one REST call and loses nothing.
+A thread that archives — whether observed live or discovered by reconciliation after downtime
+— is therefore swept until one more backfill completes. That final run collects the messages
+posted just before the thread went quiet, and then the thread drops out of every later sweep.
+A final run that failed, stopped at the page limit or never ended does not count: the listing
+holds only active threads, so an archived one is missing from it and the next sweep queues it
+again. The cost is that an archived thread Discord refuses to read is retried on every
+reconnect, like any other channel.
 
-One case is still lost. When a thread that is already archived is revived, posted in and
-archived again, all while the bot is disconnected, it is missing from the active threads at
-the next reconnect and has already had its final run, so nothing shows that it moved.
+A revived thread re-enters the sweep and its gap is filled, even when a live message reached
+it while the sweeps were still leaving it out. A thread that was never archived is always a
+candidate. At a millisecond tie the thread is backfilled again, which costs one REST call and
+loses nothing.
+
+Two cases are still lost:
+
+- **A revival nobody saw.** When a thread that is already archived is revived, posted in and
+  archived again, all while the bot is disconnected, it is missing from the active threads at
+  the next reconnect and has already had its final run, so nothing shows that it moved.
+- **A run still waiting behind a sweep that left its thread out.** When a thread that had its
+  final run is revived while the bot is disconnected, and the store does not learn of it on
+  reconnecting, the sweep leaves the thread out. A run of that thread queued before the sweep
+  and started after it takes the sweep's word, so a live message can hide what was missed.
 
 ### Mentions mean what Discord means
 
@@ -928,9 +943,12 @@ plain data, and written in the same transaction as the revision they belong to.
 - That row is the run's own outcome vocabulary, not a failure. A run that stored every
   message it fetched did not fail, so writing `backfill_run_failures` would make
   `ingestion_status` claim missing history and tell the owner to restart the daemon over
-  work that finished. A newest run carrying a completion **and** an unread-reactions row
-  reads `reactionsUnread` instead, with its own copy and its own
-  `reactionsUnreadChannelNames`, ranked below `running` and above `completed`.
+  work that finished. A channel whose newest run completed reads `reactionsUnread` instead
+  when that run, or any run since the completed one before it, carries an unread-reactions
+  row: a long history is walked in several runs, and the last one must not hide what an
+  earlier one could not read. The state has its own copy and its own
+  `reactionsUnreadChannelNames`, ranked below `running` and above `completed`, and the next
+  completed run that reads everything clears it.
 - Embeds cross into the business layer **structured** and are rendered once, on the way in,
   by `renderEmbed` in `app/business/messages.common.ts` — author, title with its link,
   description, each field as `name: value`, image, thumbnail, footer, timestamp, empty
