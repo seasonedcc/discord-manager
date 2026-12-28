@@ -22,11 +22,16 @@ describe('jobs', () => {
     expect(jobs.map((job) => job.jobName)).toEqual([
       'backfillChannel',
       'backfillIngestedChannels',
+      'recordRemovalsOfGoneThreads',
     ])
   })
 
   it('leaves the liveness heartbeat off the queue a backfill can occupy', () => {
-    expect(jobs.map((job) => job.intervalMs)).toEqual([undefined, undefined])
+    expect(jobs.map((job) => job.intervalMs)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ])
   })
 
   it('caps every job that calls Discord at five attempts', () => {

@@ -4,6 +4,7 @@ import { listChannels } from '~/business/channels.server'
 import { readIngestionStatus } from '~/business/ingestion-status.server'
 import {
   listBackfillableChannels,
+  listRefusedArchivedThreads,
   reconcileThreadArchivings,
   recordChannelArchiving,
   recordChannelSnapshot,
@@ -309,6 +310,24 @@ describe('listBackfillableChannels', () => {
         reaches: [
           ...latestArchivedStateSteps,
           'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=? AND created_at>?)',
+          'SEARCH backfill_run_completions USING INDEX backfill_run_completions_run_id_created_at_index (backfill_run_id=?)',
+          'SEARCH backfill_run_refusals USING INDEX backfill_run_refusals_run_id_created_at_index (backfill_run_id=?)',
+        ],
+      }
+    )
+  })
+})
+
+describe('listRefusedArchivedThreads', () => {
+  it('looks up each channel’s latest archived state and the runs since its latest archiving', async () => {
+    await expectEveryPlan(
+      () => fromSuccess(listRefusedArchivedThreads)({}, busyGuild.context),
+      {
+        latestStateTables,
+        scanning: ['guilds'],
+        reaches: [
+          ...latestArchivedStateSteps,
+          'SEARCH backfill_runs EXISTS USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=? AND created_at>?)',
           'SEARCH backfill_run_completions USING INDEX backfill_run_completions_run_id_created_at_index (backfill_run_id=?)',
           'SEARCH backfill_run_refusals USING INDEX backfill_run_refusals_run_id_created_at_index (backfill_run_id=?)',
         ],

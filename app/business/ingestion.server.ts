@@ -13,6 +13,7 @@ import {
   type ChannelLastMessageId,
   type FetchChannelHistory,
   type FetchLastMessageIds,
+  type IsChannelGone,
   backfillPageLimit,
   backfillPageSize,
   bookmarkReactionEmoji,
@@ -127,6 +128,14 @@ const recordMessageReactionSchema = z.object({
 const recordMessageReactionClearingSchema = z.object({
   discordMessageId: z.string().min(1),
   emoji: observedEmojiSchema.optional(),
+})
+
+const recordChannelRemovalIfGoneSchema = z.object({
+  channelId: z.string().min(1),
+  isChannelGone: z.custom<IsChannelGone>(
+    (value) => typeof value === 'function',
+    { message: 'A Discord channel lookup is required' }
+  ),
 })
 
 const runBackfillSweepSchema = z.object({
@@ -558,6 +567,20 @@ function findIngestedChannel(discordChannelId: string, discordGuildId: string) {
     .executeTakeFirst()
 }
 
+function isNotRemoved({
+  exists,
+  not,
+  selectFrom,
+}: ExpressionBuilder<DB, 'channels'>) {
+  return not(
+    exists(
+      selectFrom('channelRemovals')
+        .select('channelRemovals.id')
+        .whereRef('channelRemovals.channelId', '=', 'channels.id')
+    )
+  )
+}
+
 function latestArchivedStateOf(eb: ExpressionBuilder<DB, 'channels'>) {
   return eb
     .selectFrom(
@@ -790,6 +813,25 @@ const recordChannelSnapshot = applySchema(
   return { channelId: record.id, outcome: 'recorded' as const }
 })
 
+async function recordRemovalUnlessRecorded(channelId: string) {
+  const removal = await db()
+    .insertInto('channelRemovals')
+    .columns(['channelId', 'id'])
+    .expression((eb) =>
+      eb
+        .selectFrom('channels')
+        .select(['channels.id', eb.val(newId()).as('removalId')])
+        .where('channels.id', '=', channelId)
+        .where(isNotRemoved)
+    )
+    .returning('id')
+    .executeTakeFirst()
+
+  if (!removal) return skipped('channel_is_already_removed')
+
+  return { channelId, outcome: 'recorded' as const }
+}
+
 const recordChannelRemoval = applySchema(
   recordChannelRemovalSchema,
   ingestionContextSchema
@@ -801,12 +843,30 @@ const recordChannelRemoval = applySchema(
 
   if (!channel) return skipped('channel_not_ingested')
 
-  await db()
-    .insertInto('channelRemovals')
-    .values({ channelId: channel.id, id: newId() })
-    .execute()
+  return await recordRemovalUnlessRecorded(channel.id)
+})
 
-  return { channelId: channel.id, outcome: 'recorded' as const }
+const recordChannelRemovalIfGone = applySchema(
+  recordChannelRemovalIfGoneSchema,
+  ingestionContextSchema
+)(async ({ channelId, isChannelGone }, context) => {
+  const channel = await db()
+    .selectFrom('channels')
+    .innerJoin('guilds', 'guilds.id', 'channels.guildId')
+    .select('channels.discordChannelId')
+    .where('channels.id', '=', channelId)
+    .where('guilds.discordGuildId', '=', context.owner.guildId)
+    .executeTakeFirst()
+
+  if (!channel) return skipped('channel_not_ingested')
+
+  const isGone = await isChannelGone(channel.discordChannelId).catch(
+    () => false
+  )
+
+  if (!isGone) return skipped('channel_is_not_known_to_be_gone')
+
+  return await recordRemovalUnlessRecorded(channelId)
 })
 
 const recordChannelArchiving = applySchema(
@@ -869,15 +929,7 @@ const reconcileThreadArchivings = applySchema(
     ])
     .where('guilds.discordGuildId', '=', context.owner.guildId)
     .where('latestChannelDetails.isThread', '=', 1)
-    .where(({ exists, not, selectFrom }) =>
-      not(
-        exists(
-          selectFrom('channelRemovals')
-            .select('channelRemovals.id')
-            .whereRef('channelRemovals.channelId', '=', 'channels.id')
-        )
-      )
-    )
+    .where(isNotRemoved)
     .orderBy('channels.createdAt', 'asc')
     .orderBy('channels.discordChannelId', 'asc')
     .orderBy('channels.id', 'asc')
@@ -1666,15 +1718,7 @@ function backfillableChannels(guildId: string) {
     .innerJoin('guilds', 'guilds.id', 'channels.guildId')
     .select('channels.id')
     .where('guilds.discordGuildId', '=', guildId)
-    .where(({ exists, not, selectFrom }) =>
-      not(
-        exists(
-          selectFrom('channelRemovals')
-            .select('channelRemovals.id')
-            .whereRef('channelRemovals.channelId', '=', 'channels.id')
-        )
-      )
-    )
+    .where(isNotRemoved)
     .where((eb) =>
       eb.or([
         eb(latestArchivedStateOf(eb), 'is not', 1),
@@ -1752,6 +1796,49 @@ const listBackfillableChannels = applySchema(
 )(
   async (_input, context) =>
     await backfillableChannels(context.owner.guildId).execute()
+)
+
+const listRefusedArchivedThreadsSchema = z.object({})
+
+const listRefusedArchivedThreads = applySchema(
+  listRefusedArchivedThreadsSchema,
+  ingestionContextSchema
+)(
+  async (_input, context) =>
+    await db()
+      .selectFrom('channels')
+      .innerJoin('guilds', 'guilds.id', 'channels.guildId')
+      .select('channels.id')
+      .where('guilds.discordGuildId', '=', context.owner.guildId)
+      .where(isNotRemoved)
+      .where(latestArchivedStateOf, '=', 1)
+      .where((eb) =>
+        eb.exists(
+          eb
+            .selectFrom('backfillRuns')
+            .select('backfillRuns.id')
+            .whereRef('backfillRuns.channelId', '=', 'channels.id')
+            .where('backfillRuns.createdAt', '>', lastArchivedAtOf(eb))
+            .where(runWasRefused)
+        )
+      )
+      .where((eb) =>
+        eb.not(
+          eb.exists(
+            eb
+              .selectFrom('backfillRunCompletions')
+              .select('backfillRunCompletions.id')
+              .where(
+                'backfillRunCompletions.backfillRunId',
+                '=',
+                newestBackfillRunOf(eb)
+              )
+          )
+        )
+      )
+      .orderBy('channels.createdAt', 'asc')
+      .orderBy('channels.id', 'asc')
+      .execute()
 )
 
 const runBackfillSweep = applySchema(
@@ -1834,19 +1921,52 @@ const backfillChannel = makeJob(
   async ({
     channelId,
     fetchChannelHistory,
+    isChannelGone,
   }: {
     channelId: string
     fetchChannelHistory: FetchChannelHistory
+    isChannelGone: IsChannelGone
   }) => {
     const { outcome } = await fromSuccess(runChannelBackfill)(
       { channelId, fetchChannelHistory },
       ownerContext()
     )
 
+    if (outcome === 'refused') {
+      await fromSuccess(recordChannelRemovalIfGone)(
+        { channelId, isChannelGone },
+        ownerContext()
+      )
+    }
+
     if (outcome === 'stopped_at_the_page_limit') {
-      backfillChannel.enqueue({ channelId, fetchChannelHistory })
+      backfillChannel.enqueue({ channelId, fetchChannelHistory, isChannelGone })
     }
   }
+)
+
+const recordRemovalsOfGoneThreads = makeJob(
+  'recordRemovalsOfGoneThreads',
+  async ({
+    channelIds: [channelId, ...waitingChannelIds],
+    isChannelGone,
+  }: {
+    channelIds: string[]
+    isChannelGone: IsChannelGone
+  }) => {
+    await fromSuccess(recordChannelRemovalIfGone)(
+      { channelId, isChannelGone },
+      ownerContext()
+    )
+
+    if (waitingChannelIds.length === 0) return
+
+    recordRemovalsOfGoneThreads.enqueue({
+      channelIds: waitingChannelIds,
+      isChannelGone,
+    })
+  },
+  { dedupe: true }
 )
 
 const backfillIngestedChannels = makeJob(
@@ -1854,18 +1974,34 @@ const backfillIngestedChannels = makeJob(
   async ({
     fetchChannelHistory,
     fetchLastMessageIds,
+    isChannelGone,
   }: {
     fetchChannelHistory: FetchChannelHistory
     fetchLastMessageIds: FetchLastMessageIds
+    isChannelGone: IsChannelGone
   }) => {
-    const { channelIds } = await fromSuccess(runBackfillSweep)(
+    const { channelIds, outcome } = await fromSuccess(runBackfillSweep)(
       { fetchLastMessageIds },
       ownerContext()
     )
 
     for (const channelId of channelIds) {
-      backfillChannel.enqueue({ channelId, fetchChannelHistory })
+      backfillChannel.enqueue({ channelId, fetchChannelHistory, isChannelGone })
     }
+
+    if (outcome === 'failed') return
+
+    const refusedThreads = await fromSuccess(listRefusedArchivedThreads)(
+      {},
+      ownerContext()
+    )
+
+    if (refusedThreads.length === 0) return
+
+    recordRemovalsOfGoneThreads.enqueue({
+      channelIds: refusedThreads.map((thread) => thread.id),
+      isChannelGone,
+    })
   },
   { dedupe: true }
 )
@@ -1875,11 +2011,15 @@ export {
   backfillIngestedChannels,
   listBackfillableChannels,
   listBackfillableChannelsSchema,
+  listRefusedArchivedThreads,
+  listRefusedArchivedThreadsSchema,
   reconcileThreadArchivings,
   reconcileThreadArchivingsSchema,
   recordChannelArchiving,
   recordChannelArchivingSchema,
   recordChannelRemoval,
+  recordChannelRemovalIfGone,
+  recordChannelRemovalIfGoneSchema,
   recordChannelRemovalSchema,
   recordChannelSnapshot,
   recordChannelSnapshotSchema,
@@ -1907,6 +2047,7 @@ export {
   recordOwnerBookmarkReaction,
   recordOwnerBookmarkReactionClearing,
   recordOwnerBookmarkReactionRemoval,
+  recordRemovalsOfGoneThreads,
   runBackfillSweep,
   runBackfillSweepSchema,
   runChannelBackfill,

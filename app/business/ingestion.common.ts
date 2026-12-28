@@ -34,11 +34,15 @@ type ChannelLastMessageId = {
 
 type FetchLastMessageIds = () => Promise<ChannelLastMessageId[]>
 
+type IsChannelGone = (discordChannelId: string) => Promise<boolean>
+
 type GatewayActivity = 'never' | 'quiet' | 'receiving'
 
 type IngestionSkipReason =
   | 'channel_is_already_archived'
+  | 'channel_is_already_removed'
   | 'channel_is_not_archived'
+  | 'channel_is_not_known_to_be_gone'
   | 'channel_not_ingested'
   | 'emoji_is_not_the_bookmark_reaction'
   | 'message_not_ingested'
@@ -116,4 +120,5 @@ export type {
   FetchLastMessageIds,
   GatewayActivity,
   IngestionSkipReason,
+  IsChannelGone,
 }
