@@ -1,13 +1,13 @@
 ---
 name: testing
-description: Write and run Vitest unit tests against a real throwaway SQLite database and end-to-end specs that drive the real MCP server over stdio. Use when writing or fixing a test, running test:unit, test:e2e, or test:seed-coverage, practising TDD, mutation-proving an assertion, adding fixtures, editing the E2E seed or its fake gateway feed, writing a seed demonstration, or working on the tool coverage gate or the dev-seed coverage gate.
+description: Write and run Vitest unit tests against a real throwaway SQLite database and end-to-end specs that drive the real MCP server over stdio and HTTP. Use when writing or fixing a test, running test:unit, test:e2e, or test:seed-coverage, practising TDD, mutation-proving an assertion, adding fixtures, editing the E2E seed or its fake gateway feed, writing a seed demonstration, or working on the tool coverage gate or the dev-seed coverage gate.
 ---
 
 # Testing
 
 Everything here documents the repository as it is on `main`. If `main` disagrees with this file, `main` wins: follow it and flag the drift.
 
-Two suites and a standing gate. Unit tests exercise business functions against a real SQLite database with no mocks. End-to-end specs drive the real MCP server over stdio, seeded through the real ingestion functions by a scripted fake gateway feed. The dev-seed coverage gate proves every registered tool answers with demo state from a freshly dev-seeded store.
+Two suites and a standing gate. Unit tests exercise business functions against a real SQLite database with no mocks. End-to-end specs drive the real MCP server over stdio — and over HTTP for what only that transport does — seeded through the real ingestion functions by a scripted fake gateway feed. The dev-seed coverage gate proves every registered tool answers with demo state from a freshly dev-seeded store.
 
 ## Commands
 
@@ -157,7 +157,7 @@ E2E specs live in `tests/` and drive the product exactly as the owner's assistan
 Each spec:
 
 1. seeds the store by feeding a **scripted fake gateway feed** through the real ingestion business functions — no network, no live Discord;
-2. spawns the **real MCP server** over stdio through the harness in `tests/mcp-client.ts`;
+2. spawns the **real MCP server** through the harness in `tests/mcp-client.ts` — `openMcpSession()` over stdio, which is what a tool's behavior needs, or `openHttpMcpSession()` when the spec is about serving over HTTP;
 3. drives it with the real MCP SDK client, calling tools and asserting on their results.
 
 Discord REST calls made by `messages_send` go through an injected transport double that records every request, so a spec asserts what would have been sent without sending it.

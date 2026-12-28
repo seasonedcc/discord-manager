@@ -1,6 +1,6 @@
 # Discord Manager
 
-Self-hosted Discord bookmarks, catch-up digests, and triage for your AI assistant, over MCP — no Nitro required. The product is headless: a discord.js bot ingests one guild's messages into a local append-only SQLite event store, and an MCP stdio server is the entire user surface. Every deployment is single-owner — one bot token, one owner user id, one guild, one database file. `docs/architecture.md` is the reference for the whole design.
+Self-hosted Discord bookmarks, catch-up digests, and triage for your AI assistant, over MCP — no Nitro required. The product is headless: a discord.js bot ingests one guild's messages into a local append-only SQLite event store, and an MCP server — over stdio, or over HTTP for whoever hosts it away from their assistant — is the entire user surface. Every deployment is single-owner — one bot token, one owner user id, one guild, one database file. `docs/architecture.md` is the reference for the whole design.
 
 ## The append-only doctrine
 
@@ -24,7 +24,8 @@ pnpm install                    # Install dependencies
 **Development:**
 ```bash
 pnpm run ingest                 # Run the gateway ingestion daemon
-pnpm run mcp                    # Run the MCP stdio server
+pnpm run mcp                    # Run the MCP server over stdio
+pnpm run mcp:http               # Run the MCP server over HTTP, with /health for monitors
 pnpm run lint                   # Check code style with Biome
 pnpm run lint-fix               # Auto-fix linting and formatting issues
 pnpm run tsc                    # Type-check
@@ -43,7 +44,7 @@ pnpm run db:seed:dev            # Seed a freshly created, empty development data
 ```bash
 pnpm run test                   # Unit tests, the end-to-end suite, then the dev-seed coverage gate
 pnpm run test:unit              # Vitest against a throwaway SQLite database
-pnpm run test:e2e               # Behavior specs driving the real MCP server over stdio
+pnpm run test:e2e               # Behavior specs driving the real MCP server over stdio and HTTP
 pnpm run test:seed-coverage     # Every tool answers with demo state from a freshly dev-seeded store
 ```
 
@@ -89,7 +90,7 @@ For comprehensive type-safety guidelines, load the `type-safety` skill.
 
 - `app/business/` contains domain functions with `.server.ts`, `.common.ts`, and `.test.ts` files. Load the `business-folder` skill for details.
 - Functions are built with `composable-functions` and `applySchema(inputSchema, contextSchema)`; context validation is where authorization lives. Load the `composable-functions` skill.
-- The owner is configured, not authenticated: `ownerContext()` builds context from env plus the store, and every business function validates it. The MCP layer contains zero authorization.
+- The owner is configured, not authenticated: `ownerContext()` builds context from env plus the store, and every business function validates it. The MCP layer contains zero authorization — the token `mcp:http` asks for authenticates the client and decides nothing about what a call may do.
 - **No cross-imports** between business files, to prevent circular dependencies. If `app/business/digests.server.ts` imports from `app/business/auth.server.ts`, then `auth.server.ts` cannot import anything from `digests.server.ts`.
 - Reusable, app-agnostic abstractions live in `app/framework/`. Load the `framework-folder` and `business-folder` skills for deciding where a new abstraction belongs.
 - Environment variables are typed at the boundary — load the `env-vars` skill before adding or reading one.

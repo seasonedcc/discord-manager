@@ -4,7 +4,7 @@ Let an AI assistant run your Discord server day for you. Discord Manager is a he
 
 > "Catch me up on #engineering since yesterday, bookmark anything that needs me, and answer the deploy question in the thread."
 
-Each person runs their own bot and their own local stack. Nothing is shared, nothing leaves your machine but the Discord API calls your own bot makes.
+Each person runs their own bot and their own local stack. Nothing is shared, and nothing leaves the machine it runs on but the Discord API calls your own bot makes and the answers your assistant asks for.
 
 ## What you get
 
@@ -79,7 +79,76 @@ pnpm run mcp
 
 If your client cannot find `pnpm` — GUI apps often start without your shell's PATH — put the absolute path in `.mcp.json` instead (`which pnpm` tells you where it lives), and give it the repo directory as the working directory.
 
+Your assistant spawns this server, so both have to live on one machine. When the bot runs somewhere else, [host it on a server](#host-it-on-a-server) instead.
+
 Then just talk: *"What did I miss since this morning?"* — *"Bookmark that as something to answer later."* — *"Sort my bookmark inbox."* — *"Reply that we'll ship it Thursday."*
+
+## Host it on a server
+
+A bot that never misses a message wants a machine that never sleeps, and that is rarely the one your assistant runs on. `pnpm run mcp:http` serves the same tools over HTTP, so an assistant anywhere you allow can use a store that lives on the host.
+
+### Serve the tools
+
+On the host, follow steps 1 to 4 of [Setup](#setup). Then make a token:
+
+```bash
+openssl rand -hex 32
+```
+
+Put it in the host's `.env`:
+
+```bash
+MCP_HTTP_TOKEN=the-token-you-just-made
+```
+
+Keep both of these running from the repo directory, side by side, with whatever keeps things running on that machine:
+
+```bash
+pnpm run ingest
+pnpm run mcp:http
+```
+
+The second one says where it listens: `Discord Manager is serving MCP at http://127.0.0.1:4141/mcp`.
+
+| Setting | Default | What it decides |
+| --- | --- | --- |
+| `MCP_HTTP_TOKEN` | none — `mcp:http` refuses to start without it | The secret every client has to send |
+| `MCP_HTTP_HOST` | `127.0.0.1` | The address to listen on. The default is reachable only from the host itself |
+| `MCP_HTTP_PORT` | `4141` | The port to listen on |
+
+### Reach it safely
+
+**The token is all anyone needs to read everything in your store and post as your bot.** The server speaks plain HTTP, so on an open network the token and your messages would travel in the clear. Put encryption in front before anything outside the host can reach it:
+
+- **An SSH tunnel** needs no other setup. Leave `MCP_HTTP_HOST` alone and run this on your assistant's machine: `ssh -N -L 4141:127.0.0.1:4141 you@your-host`. The tools are then at `http://127.0.0.1:4141/mcp` there too.
+- **A reverse proxy with TLS** on the host keeps `MCP_HTTP_HOST` alone as well. Forward to `http://127.0.0.1:4141`, let it pass the `Authorization` header through, and give it more than 55 seconds before it times a request out, because that is how long `activity_since` can wait.
+- **An encrypted private network**, such as a VPN, works by setting `MCP_HTTP_HOST` to the host's address on that network.
+
+### Connect your assistant
+
+With Claude Code, on the assistant's machine:
+
+```bash
+claude mcp add --transport http discord-manager http://127.0.0.1:4141/mcp --header "Authorization: Bearer YOUR_TOKEN"
+```
+
+Use your proxy's `https://` address or the private one instead if that is how you reach the host, and keep `/mcp` at the end. The command covers the project you run it in; add `--scope user` to have the tools everywhere. Any other MCP client that speaks Streamable HTTP takes the same address and the same header.
+
+Restarting `mcp:http` is safe at any moment. It keeps no session, so a connected assistant simply carries on with its next call, and a stop lets the calls already under way finish first — a send reaches Discord and gets recorded, and an `activity_since` wait can hold the stop for up to 55 seconds. Do restart it after restoring a backup: a running server keeps the old file open.
+
+### Check that it is receiving
+
+```bash
+curl -i http://127.0.0.1:4141/health
+```
+
+`/health` takes no token and says nothing but yes or no, so a monitor can poll it. It answers `200` while the store opens and the bot is receiving from Discord, and `503` otherwise. A `503` means one of these:
+
+- `pnpm run ingest` stopped, or lost Discord, more than five minutes ago. Those are the same five minutes `ingestion_status` allows, so an ordinary reconnect never trips it.
+- The bot has never connected. Check `DISCORD_BOT_TOKEN` and `DISCORD_GUILD_ID`.
+- There is no store at `DATABASE_PATH`, or it cannot be opened. `pnpm run db:migrate` creates it.
+
+`ingestion_status` tells you which of the first two it is. No answer at all means `mcp:http` itself is down.
 
 ## Try it before inviting a bot
 
@@ -135,6 +204,7 @@ The seed only ever runs against a freshly created, empty database. With demo cre
 - **`messages_fetch` is the escape hatch, not the reading tool.** Catching up, listing mentions and listing bookmarks answer instantly out of the local store and never touch the network — that is where reading belongs. Reach for `messages_fetch` when you need what only Discord has right now: a fresh attachment link, the embeds of a message ingested before they were captured, or the reactions standing on a message — which emoji, how many of each, and whether you are among the people who reacted. It never tells you *who* the others are: reactor identities are read to answer that one question and never leave your machine. If Discord refuses to list them, the fetch still comes back with the message and simply says nothing about reactions, rather than claiming there are none.
 - **Pinging somebody takes their id, not their name.** Discord only pings when a message carries `<@id>`, so a reply that reads *"Maya — can you take this?"* reaches nobody. `members_list` turns part of a name into that id, and turns an id you met inside somebody else's message back into a person. The bot learns a person the first time it sees them post, which is also why nobody who has only ever lurked is in there. Only the bot you post through is marked, with `isYourBot` — Discord tells the ingest daemon which account it connected as, and nothing in the store says whether anyone else is a bot, so nothing here claims to know.
 - **Before you leave a role, ask what it costs.** `channels_access` with a role's `discordRoleId` from `roles_list` runs Discord's own permission rules twice — once with the roles you hold and once without that one — and answers with every channel and active thread you can view now, whether you could still view it, and the server-wide permissions you would no longer have without it, worded as Discord's role settings word them. When the answer is trivially nothing, it says why: you own the server, another of your roles grants Administrator, or you never held the role. While you are timed out it judges you the way Discord does meanwhile — only View Channels and Read Message History count — and says until when. Owning the server or holding Administrator exempts you, so then it says nothing about the timeout, unless the role you ask about is all that exempts you. It only ever names channels you can view right now — a channel hidden from you stays hidden. And it judges only what Discord shows the bot: a channel the bot cannot view may be missing from the answer and its active threads always are, archived threads are left out, and so is a private thread you see only because someone added you to it.
+- **Every tool says whether it only reads.** A client that honors MCP's read-only hint can let your assistant catch up without asking, and still stop for your approval before it posts, opens a thread, or changes a bookmark or a reason.
 - **One deployment, one server, one owner.** The bot only records the server you configured, and only answers to you. Teammates clone the repo and create their own app — five minutes each, no shared infrastructure.
 - **This is a bot, not your account.** Automating a user account ("self-botting") violates Discord's Terms of Service and risks a ban; Discord Manager only ever acts through a bot you created, posting as itself.
 
@@ -168,7 +238,7 @@ The import refuses to run when `DATABASE_PATH` already exists, so it can never e
 
 ```bash
 pnpm run test:unit   # Vitest against a real throwaway SQLite store — no mocks
-pnpm run test:e2e    # behavior specs driving the real MCP server over stdio
+pnpm run test:e2e    # behavior specs driving the real MCP server over stdio and HTTP
 pnpm run test        # both
 pnpm run lint
 pnpm run tsc
