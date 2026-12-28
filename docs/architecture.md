@@ -317,7 +317,8 @@ what tells its rows apart where a parent's rows are one set read whole
 - `channel_archivings` / `channel_unarchivings` — reversible pair; the newer of the two
   latest rows says whether Discord currently has the thread archived, and no rows at all
   means it never was. Only threads ever get rows.
-- `channel_removals` — existence is state (channel deleted/hidden from the bot).
+- `channel_removals` — existence is state, and one row per channel: Discord announced that
+  the channel was deleted, or answered that it no longer exists.
 - `member_detail_revisions` — username, displayName.
 - `message_revisions` — full content snapshot; the first revision lands with ingestion,
   one more per observed edit. Never an `editedAt` column.
@@ -663,7 +664,9 @@ partials for reactions on uncached messages). Handlers translate events to busin
   still standing on the message, narrowed to the one emoji for RemoveEmoji, plus the
   bookmark removal when the clear covers the owner's standing 🔖
 - channel/thread create/update/delete → channel revisions/removals, plus the archiving or
-  unarchiving event when a thread's archived state changed
+  unarchiving event when a thread's archived state changed. A thread's deletion is read off
+  the gateway payload through `client.ws`: discord.js emits no `threadDelete` for a thread
+  missing from its cache, and an archived thread is missing from it after every restart
 
 A fresh identify (`shardReady`) and a resume (`shardResume`) both enqueue the gap sweep,
 `backfillIngestedChannels`; the sweep asks the scheduler to keep only one waiting copy of
@@ -815,9 +818,8 @@ A final run that failed, stopped at the page limit or never ended does not count
 holds only active threads, so an archived one is missing from it and the next sweep queues it
 again.
 
-A refusal ends it too. A thread deleted while the bot was away is recorded as archived, never
-as removed, and a thread in a channel the bot lost cannot be read either; without this rule
-each would be retried on every reconnect forever.
+A refusal ends it too. A thread in a channel the bot lost cannot be read, and without this
+rule it would be retried on every reconnect forever.
 
 - **What counts as a refusal.** Unknown Channel (10003), Missing Access (50001) and Missing
   Permissions (50013), on the channel or on its messages. `makeChannelHistoryFetcher` turns
@@ -830,8 +832,45 @@ each would be retried on every reconnect forever.
   with access restored gets everything it missed.
 - **What this costs.** Messages missed in an archived thread the bot could not read stay
   missing until the first reconnect after somebody posts in it again, even when access returns
-  first. Until then the thread reads `failed`, and one that was deleted reads `failed` for
-  good.
+  first. Until then the thread reads `failed`.
+
+### A channel Discord no longer has is removed
+
+Discord announces a deletion only to a bot that is connected. A thread deleted while the
+daemon was down is missing from the active threads, so it is recorded as archived, and its
+final run is refused. Left there it would read `failed` for good, with advice about access
+that cannot work. So a refusal is followed by a question about the channel itself, and the
+answer that it no longer exists is recorded as a `channel_removals` row.
+
+- **Only Unknown Channel (10003) counts, and only on the channel itself.** A removal cannot
+  be taken back, so `makeChannelGoneChecker` asks Discord again, past the discord.js cache.
+  Missing Access, Missing Permissions, any other 404, a 500, a timeout and a channel
+  discord.js cannot read all record nothing.
+- **A refused run asks at once**, for channels and threads, archived or not. The run keeps
+  its failure and refusal rows.
+- **A sweep asks about the threads it leaves out.** `listRefusedArchivedThreads` names the
+  archived threads whose final run was refused. They get no more runs, so each reconnect
+  whose listing Discord answered asks about them instead. That covers a thread that was
+  unreadable first and deleted later, and one refused before this rule existed.
+- **The questions wait behind the backfills.** `recordRemovalsOfGoneThreads` asks about one
+  thread and queues itself again for the rest, so a long history waiting for its next run
+  waits for one question at most. The scheduler keeps one waiting copy, so a reconnect storm
+  does not repeat them. A question that fails changes nothing and comes back at the next
+  reconnect.
+- **A removal is written once.** One statement inserts it only where the channel has none, so
+  a lookup and an announced deletion cannot both record it.
+- **The questions have no telemetry tables.** Each one is a step of a run or a sweep that is
+  already recorded, a positive answer is the removal row, and any other answer changes nothing
+  the owner reads. Recording those would add rows on every reconnect for as long as an
+  unreadable thread exists.
+- **What it costs.** One request per unreadable archived thread per reconnect.
+- **What it cannot see.** A thread whose final run completed and that was deleted later, while
+  the daemon was down, is never asked about. It stays in `channels_list` as archived.
+
+A removed channel leaves `channels_list` and every count in `ingestion_status`. What was said
+in it stays in the store, and catch-ups, mentions, counts and bookmarks still answer with it.
+
+### A revived thread fills its gap
 
 A revived thread re-enters the sweep and its gap is filled at the next reconnect, even when it
 has archived again by then. A thread that was never archived is always a candidate. At a
