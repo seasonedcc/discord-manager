@@ -25,4 +25,4 @@ async function atADistinctInstant<Outcome>(act: () => Promise<Outcome>) {
   return outcome
 }
 
-export { atADistinctInstant }
+export { atADistinctInstant, waitForTheStoreClockToTick }
