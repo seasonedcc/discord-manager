@@ -4002,12 +4002,74 @@ describe('runBackfillSweep', () => {
     expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
   })
 
+  it('takes no word on an archived thread from a sweep an earlier version left it out of', async () => {
+    const [before, missed, live] = consecutiveMessages(3)
+    const { channel, context, discord } = await createChannelCaughtUpWith([
+      before,
+    ])
+
+    await dropGateway(context)
+    discord.messages.push(missed, live)
+    await connectGateway(context)
+    await archive(channel, context)
+    await atADistinctInstant(() =>
+      recordBackfillRunFor(channel.id, new Date().toISOString())
+    )
+    await atADistinctInstant(() =>
+      recordSweepCompletion({ queuedChannelCount: 0 })
+    )
+    await hearLive(channel, live, context)
+    await connectGateway(context)
+    await sweepTheArchived(channel, context, discord)
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+  })
+
+  it('takes no word on an archived thread from the sweep that left it out, even for a run already waiting', async () => {
+    const [before, missed, live] = consecutiveMessages(3)
+    const { channel, context, discord } = await createChannelCaughtUpWith([
+      before,
+    ])
+
+    await archive(channel, context)
+    await sweepTheArchived(channel, context, discord)
+    await dropGateway(context)
+    discord.messages.push(missed, live)
+    await connectGateway(context)
+    await hearLive(channel, live, context)
+
+    expect(await atADistinctInstant(() => sweep(context, []))).toMatchObject({
+      channelIds: [],
+    })
+
+    await atADistinctInstant(() =>
+      runChannelBackfill(
+        {
+          channelId: channel.id,
+          fetchChannelHistory: discord.fetchChannelHistory,
+        },
+        context
+      )
+    )
+    await connectGateway(context)
+    await atADistinctInstant(() =>
+      fromSuccess(recordChannelUnarchiving)(
+        { discordChannelId: channel.discordChannelId },
+        context
+      )
+    )
+    await sweepAndBackfill(channel, context, discord)
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+  })
+
   it('takes no word on a thread from a sweep that started in the very instant it was revived', async () => {
     const [before, missed, live] = consecutiveMessages(3)
     const { channel, context, discord } = await createChannelCaughtUpWith([
       before,
     ])
 
+    await archive(channel, context)
     await dropGateway(context)
     discord.messages.push(missed, live)
     await connectGateway(context)

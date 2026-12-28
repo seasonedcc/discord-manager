@@ -725,8 +725,8 @@ known to be stored**, derived at query time by `backfillCursorOf` in three steps
   loses nothing: the newest run never completed, so the next sweep queues the channel.
 - **A sweep speaks only for channels it could have queued.** A daemon killed between a sweep
   and its runs leaves the queued channels unsettled, because the sweep recorded them. A
-  sweep that started no later than a thread's latest unarchiving never looked at that
-  thread, so it settles nothing there. A sweep that counted queued channels without
+  sweep that started while a thread was archived settles nothing there, whether it queued
+  that thread or left it out. A sweep that counted queued channels without
   recording which — every sweep that found something before
   `backfill_sweep_queued_channels` existed — settles nobody.
 - **Every tie counts as an interruption.** Two events in the same millisecond cost at most
@@ -811,15 +811,9 @@ it while the sweeps were still leaving it out. A thread that was never archived 
 candidate. At a millisecond tie the thread is backfilled again, which costs one REST call and
 loses nothing.
 
-Two cases are still lost:
-
-- **A revival nobody saw.** When a thread that is already archived is revived, posted in and
-  archived again, all while the bot is disconnected, it is missing from the active threads at
-  the next reconnect and has already had its final run, so nothing shows that it moved.
-- **A run still waiting behind a sweep that left its thread out.** When a thread that had its
-  final run is revived while the bot is disconnected, and the store does not learn of it on
-  reconnecting, the sweep leaves the thread out. A run of that thread queued before the sweep
-  and started after it takes the sweep's word, so a live message can hide what was missed.
+One case is still lost. When a thread that is already archived is revived, posted in and
+archived again, all while the bot is disconnected, it is missing from the active threads at
+the next reconnect and has already had its final run, so nothing shows that it moved.
 
 ### Mentions mean what Discord means
 

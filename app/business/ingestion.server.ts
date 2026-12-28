@@ -1213,13 +1213,33 @@ function newestSweepStartVouchingFor({
         ),
         not(
           exists(
-            selectFrom('channelUnarchivings')
-              .select('channelUnarchivings.id')
-              .where('channelUnarchivings.channelId', '=', channelId)
+            selectFrom('channelArchivings')
+              .select('channelArchivings.id')
+              .where('channelArchivings.channelId', '=', channelId)
               .whereRef(
-                'channelUnarchivings.createdAt',
-                '>=',
+                'channelArchivings.createdAt',
+                '<=',
                 'backfillSweeps.createdAt'
+              )
+              .where((archiving) =>
+                archiving.not(
+                  archiving.exists(
+                    archiving
+                      .selectFrom('channelUnarchivings')
+                      .select('channelUnarchivings.id')
+                      .where('channelUnarchivings.channelId', '=', channelId)
+                      .whereRef(
+                        'channelUnarchivings.createdAt',
+                        '>',
+                        'channelArchivings.createdAt'
+                      )
+                      .whereRef(
+                        'channelUnarchivings.createdAt',
+                        '<',
+                        'backfillSweeps.createdAt'
+                      )
+                  )
+                )
               )
           )
         ),
