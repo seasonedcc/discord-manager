@@ -49,6 +49,7 @@ test('ingestion status owns up to the channels no backfill has visited', async (
     clock,
     cutShort,
     keptFromTheBot,
+    lateHistory,
     liveAheadOfTheSweep,
     longHistory,
     refusedThread,
@@ -84,7 +85,7 @@ test('ingestion status owns up to the channels no backfill has visited', async (
 
   assert.equal(ingestion.backfill.status, 'running')
   assert.deepEqual(ingestion.backfill.channels, {
-    completed: 4,
+    completed: 5,
     failed: 0,
     reactionsUnread: 2,
     running: 1,
@@ -118,7 +119,8 @@ test('ingestion status owns up to the channels no backfill has visited', async (
       catchUp.fetchedMessageCount +
       longHistory.firstRun.fetchedMessageCount +
       recovery.fetchedMessageCount +
-      comeback.fetchedMessageCount
+      comeback.fetchedMessageCount +
+      lateHistory.granted.fetchedMessageCount
   )
   assert.equal(
     ingestion.backfill.storedMessageCount,
@@ -128,7 +130,8 @@ test('ingestion status owns up to the channels no backfill has visited', async (
       catchUp.storedMessageCount +
       longHistory.firstRun.storedMessageCount +
       recovery.storedMessageCount +
-      comeback.storedMessageCount
+      comeback.storedMessageCount +
+      lateHistory.granted.storedMessageCount
   )
   assert.ok(ingestion.backfill.lastCheckedAt !== null)
   assert.ok(ingestion.backfill.lastRunStartedAt !== null)

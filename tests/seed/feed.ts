@@ -1,5 +1,10 @@
 import { type Result, fromSuccess } from 'composable-functions'
-import { type Client, Events } from 'discord.js'
+import {
+  type Client,
+  Collection,
+  Events,
+  PermissionsBitField,
+} from 'discord.js'
 import { ownerContext } from '~/business/auth.server'
 import {
   type BackfilledMessage,
@@ -30,6 +35,7 @@ import {
   handleReactionAdded,
   handleReactionRemoved,
   handleReactionsCleared,
+  makeChannelHistoryFetcher,
   registerGatewayListeners,
 } from '~/ingest/gateway.server'
 import { nextDiscordId } from '../discord-ids'
@@ -49,6 +55,16 @@ type SeededChannel = {
   name: string
   position?: number
   topic?: string
+}
+
+type ScriptedChannel = {
+  guildId: string
+  id: string
+  isDMBased: () => boolean
+  isTextBased: () => boolean
+  isThread: () => boolean
+  name: string
+  parent: ScriptedChannel | null
 }
 
 type SeededMessage = {
@@ -124,12 +140,29 @@ async function identifyAsBot(bot: SeededMember) {
   return bot
 }
 
-async function disconnectGateway() {
-  const handlers = new Map<string, () => Promise<unknown>>()
-  const on = (event: string, handler: () => Promise<unknown>) => {
-    handlers.set(event, handler)
+type GatewayListener = (...happening: unknown[]) => Promise<unknown>
+
+async function dispatchFromTheGateway(
+  event: string,
+  {
+    happening = [],
+    knownChannels = [],
+  }: { happening?: unknown[]; knownChannels?: ScriptedChannel[] } = {}
+) {
+  const listeners = new Map<string, GatewayListener>()
+  const on = (event: string, listener: GatewayListener) => {
+    listeners.set(event, listener)
   }
-  const scriptedClient = { on, ws: { on } } as unknown as Client
+  const scriptedClient = {
+    channels: {
+      cache: new Collection(
+        knownChannels.map((channel) => [channel.id, channel])
+      ),
+    },
+    guilds: { cache: new Collection() },
+    on,
+    ws: { on },
+  } as unknown as Client
 
   registerGatewayListeners(scriptedClient, {
     fetchChannelHistory: async () => [],
@@ -137,15 +170,49 @@ async function disconnectGateway() {
     isChannelGone: async () => false,
   })
 
-  const loseTheLink = handlers.get(Events.ShardReconnecting)
+  const listen = listeners.get(event)
 
-  if (!loseTheLink) {
+  if (!listen) {
     throw new Error(
-      'The gateway listeners ignore a shard that starts reconnecting, so the fake feed cannot drop the link'
+      `The gateway listeners ignore ${event}, so the fake feed cannot make it happen`
     )
   }
 
-  await withADistinctInstant(loseTheLink())
+  await withADistinctInstant(listen(...happening))
+}
+
+async function disconnectGateway() {
+  await dispatchFromTheGateway(Events.ShardReconnecting)
+}
+
+async function comeBackOnlineKnowing(knownChannels: ScriptedChannel[]) {
+  await dispatchFromTheGateway(Events.ShardReady, { knownChannels })
+}
+
+function scriptChannel({
+  category,
+  discordChannelId = nextDiscordId(),
+  holdsMessages,
+  name,
+}: {
+  category?: ScriptedChannel
+  discordChannelId?: string
+  holdsMessages: boolean
+  name: string
+}): ScriptedChannel {
+  return {
+    guildId: ownerContext().owner.guildId,
+    id: discordChannelId,
+    isDMBased: () => false,
+    isTextBased: () => holdsMessages,
+    isThread: () => false,
+    name,
+    parent: category ?? null,
+  }
+}
+
+async function createInDiscord(channel: ScriptedChannel) {
+  await dispatchFromTheGateway(Events.ChannelCreate, { happening: [channel] })
 }
 
 async function observeChannel({
@@ -455,22 +522,39 @@ function draftHistory({
   }
 }
 
+const readWithoutReadMessageHistory = makeChannelHistoryFetcher({
+  channels: {
+    fetch: async () => ({
+      isDMBased: () => false,
+      isTextBased: () => true,
+      isVoiceBased: () => false,
+      messages: { fetch: async () => new Collection() },
+      permissionsFor: () => new PermissionsBitField('ViewChannel'),
+    }),
+  },
+  user: {},
+} as unknown as Client)
+
 async function backfillChannel({
   channel,
   history,
   pageLimit,
   refusedByDiscord = false,
+  withoutReadMessageHistory = false,
 }: {
   channel: SeededChannel
   history: BackfilledMessage[]
   pageLimit?: number
   refusedByDiscord?: boolean
+  withoutReadMessageHistory?: boolean
 }) {
-  const fetchChannelHistory: FetchChannelHistory = async ({
-    afterDiscordMessageId,
-    limit,
-  }) => {
+  const fetchChannelHistory: FetchChannelHistory = async (request) => {
+    const { afterDiscordMessageId, limit } = request
+
     if (refusedByDiscord) throw new ChannelHistoryRefusedError('Missing Access')
+    if (withoutReadMessageHistory) {
+      return await readWithoutReadMessageHistory(request)
+    }
 
     return history
       .filter(
@@ -552,7 +636,9 @@ const feed = {
   archiveThread,
   backfillChannel,
   clearReactions,
+  comeBackOnlineKnowing,
   connectGateway,
+  createInDiscord,
   deleteMessage,
   disconnectGateway,
   draftHistory,
@@ -565,6 +651,7 @@ const feed = {
   postMessage,
   reactToMessage,
   reconnectGateway,
+  scriptChannel,
   sweepChannels,
   undoReaction,
 }

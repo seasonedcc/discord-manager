@@ -1,4 +1,5 @@
 import { ownerContext } from '~/business/auth.server'
+import { aCategoryIsCreatedWhileTheBotWatches } from './a-category-is-created-while-the-bot-watches'
 import { aChannelLeavesTheBotsView } from './a-channel-leaves-the-bots-view'
 import { aLiveMessageLandsAheadOfTheSweep } from './a-live-message-lands-ahead-of-the-sweep'
 import { aLongHistoryWaitsForItsNextRun } from './a-long-history-waits-for-its-next-run'
@@ -13,6 +14,7 @@ import { readClock } from './clock'
 import { discordKeepsAChannelFromTheBot } from './discord-keeps-a-channel-from-the-bot'
 import { feed } from './feed'
 import { historyArrivesThroughABackfill } from './history-arrives-through-a-backfill'
+import { readMessageHistoryIsGrantedLate } from './read-message-history-is-granted-late'
 import { theBotPostsAndSomebodyAnswers } from './the-bot-posts-and-somebody-answers'
 import { theOwnerBookmarksAMessage } from './the-owner-bookmarks-a-message'
 import { theTeamServerComesOnline } from './the-team-server-comes-online'
@@ -41,6 +43,7 @@ async function feedEveryJourney() {
 
   const { announcements, engineering, lobby, releaseThread } =
     await theTeamServerComesOnline({ bot })
+  const category = await aCategoryIsCreatedWhileTheBotWatches()
   const { retiredStandup } = await aChannelLeavesTheBotsView()
   const keptFromTheBot = await discordKeepsAChannelFromTheBot()
   const channels = { announcements, engineering }
@@ -101,6 +104,7 @@ async function feedEveryJourney() {
     clock,
     members,
   })
+  const lateHistory = await readMessageHistoryIsGrantedLate({ clock, members })
   const shortDrop = await aShortDropHidesAMessage({
     channels: { releaseThread },
     clock,
@@ -114,9 +118,11 @@ async function feedEveryJourney() {
     bookmarks,
     bot,
     botAnswers,
+    category,
     channels: {
       ...channels,
       billing: liveAheadOfTheSweep.billing,
+      hiring: lateHistory.hiring,
       hotfixThread: archiving.hotfixThread,
       leadership: keptFromTheBot.leadership,
       lobby,
@@ -131,6 +137,7 @@ async function feedEveryJourney() {
     cutShort,
     guild,
     keptFromTheBot,
+    lateHistory,
     liveAheadOfTheSweep,
     longHistory,
     members,
