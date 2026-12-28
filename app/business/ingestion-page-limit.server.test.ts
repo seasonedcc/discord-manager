@@ -2,9 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { fromSuccess } from 'composable-functions'
 import { vi } from 'vitest'
 import { ownerContext } from '~/business/auth.server'
+import { readIngestionStatus } from '~/business/ingestion-status.server'
 import { makeJob, makeSchedulerRunner } from '~/framework/scheduler.server'
 import { configuredGuild, createChannel, snowflake } from '~/test/fixtures'
 import { afterEach, beforeEach, db, describe, expect, it } from '~/test/prelude'
+import { atADistinctInstant } from '~/test/store-clock'
 import {
   type BackfilledMessage,
   type FetchChannelHistory,
@@ -93,7 +95,9 @@ describe('backfillChannel', () => {
 
   it('finishes a history longer than one run may read from a single sweep, while live messages arrive and other channels get their turn', async () => {
     const guild = await configuredGuild()
-    const long = await createChannel({ guildId: guild.id })
+    const long = await atADistinctInstant(() =>
+      createChannel({ guildId: guild.id })
+    )
     const short = await createChannel({ guildId: guild.id })
     const history = consecutiveMessages(messagesPerRun * 2 + 3)
     const [alreadyLive, liveBetweenRuns] = history.slice(-2)
@@ -159,6 +163,45 @@ describe('backfillChannel', () => {
     expect(enqueue.mock.calls).toEqual([
       [{ channelId: channel.id, fetchChannelHistory }],
     ])
+  })
+
+  it('finishes an archived thread after a restart that came before its next run', async () => {
+    const guild = await configuredGuild()
+    const thread = await atADistinctInstant(() =>
+      createChannel({ archived: true, guildId: guild.id, isThread: 1 })
+    )
+    const history = consecutiveMessages(messagesPerRun + 1)
+    const fetchChannelHistory: FetchChannelHistory = async ({
+      discordChannelId,
+      ...page
+    }) =>
+      discordChannelId === thread.discordChannelId
+        ? pageAfter(history, page)
+        : []
+    const readBackfillStatus = async () => {
+      const { ingestion } = await fromSuccess(readIngestionStatus)(
+        {},
+        ownerContext()
+      )
+
+      return ingestion.backfill.status
+    }
+    const nextRun = vi
+      .spyOn(backfillChannel, 'enqueue')
+      .mockImplementation(() => {})
+
+    await backfillChannel.run({ channelId: thread.id, fetchChannelHistory })
+    nextRun.mockRestore()
+
+    expect(await readBackfillStatus()).toBe('running')
+
+    backfillIngestedChannels.enqueue({
+      fetchChannelHistory,
+      fetchLastMessageIds: async () => [],
+    })
+    await passTheWholeQueue(4)
+
+    expect(await readBackfillStatus()).toBe('completed')
   })
 
   it('asks for nothing more once the history is complete', async () => {

@@ -1147,10 +1147,9 @@ function newestMessageIdOf(eb: ExpressionBuilder<DB, 'channels'>) {
     .limit(1)
 }
 
-function newestCompletedBackfillStartOf(eb: ExpressionBuilder<DB, 'channels'>) {
+function completedBackfillRunsOf(eb: ExpressionBuilder<DB, 'channels'>) {
   return eb
     .selectFrom('backfillRuns')
-    .select('backfillRuns.createdAt')
     .whereRef('backfillRuns.channelId', '=', 'channels.id')
     .where(({ exists, selectFrom }) =>
       exists(
@@ -1163,6 +1162,11 @@ function newestCompletedBackfillStartOf(eb: ExpressionBuilder<DB, 'channels'>) {
           )
       )
     )
+}
+
+function newestCompletedBackfillStartOf(eb: ExpressionBuilder<DB, 'channels'>) {
+  return completedBackfillRunsOf(eb)
+    .select('backfillRuns.createdAt')
     .orderBy('backfillRuns.createdAt', 'desc')
     .orderBy('backfillRuns.id', 'desc')
     .limit(1)
@@ -1615,10 +1619,8 @@ function backfillableChannels(guildId: string) {
         eb(latestArchivedStateOf(eb), 'is not', 1),
         eb.not(
           eb.exists(
-            eb
-              .selectFrom('backfillRuns')
+            completedBackfillRunsOf(eb)
               .select('backfillRuns.id')
-              .whereRef('backfillRuns.channelId', '=', 'channels.id')
               .where('backfillRuns.createdAt', '>', lastArchivedAtOf(eb))
           )
         ),
