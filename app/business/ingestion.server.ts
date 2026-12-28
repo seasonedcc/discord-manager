@@ -1,5 +1,5 @@
 import { InputError, applySchema, fromSuccess } from 'composable-functions'
-import type { ExpressionBuilder, Transaction } from 'kysely'
+import type { Expression, ExpressionBuilder, Transaction } from 'kysely'
 import { sql } from 'kysely'
 import { z } from 'zod'
 import { ownerContext, ownerContextSchema } from '~/business/auth.server'
@@ -15,7 +15,6 @@ import {
   backfillPageLimit,
   backfillPageSize,
   bookmarkReactionEmoji,
-  discordHistoryBeginningSnowflake,
   skipped,
 } from './ingestion.common'
 import {
@@ -29,6 +28,8 @@ import {
   renderEmbed,
   renderEmoji,
 } from './messages.common'
+
+const beforeTheFirstMessage = 0
 
 const pageLimitReachedMessage =
   'Stopped at the page limit before reaching the newest messages'
@@ -1148,12 +1149,202 @@ function newestMessageIdOf(eb: ExpressionBuilder<DB, 'channels'>) {
     .limit(1)
 }
 
-function newestBackfillCursor(channelId: string) {
+function newestCompletedBackfillStartOf(eb: ExpressionBuilder<DB, 'channels'>) {
+  return eb
+    .selectFrom('backfillRuns')
+    .select('backfillRuns.createdAt')
+    .whereRef('backfillRuns.channelId', '=', 'channels.id')
+    .where(({ exists, selectFrom }) =>
+      exists(
+        selectFrom('backfillRunCompletions')
+          .select('backfillRunCompletions.id')
+          .whereRef(
+            'backfillRunCompletions.backfillRunId',
+            '=',
+            'backfillRuns.id'
+          )
+      )
+    )
+    .orderBy('backfillRuns.createdAt', 'desc')
+    .orderBy('backfillRuns.id', 'desc')
+    .limit(1)
+}
+
+function newestSweepStartVouchingFor({
+  backfilledAt,
+  channelId,
+}: {
+  backfilledAt: Expression<string | null>
+  channelId: Expression<string>
+}) {
   return db()
-    .selectFrom('channels')
-    .select((eb) => newestMessageIdOf(eb).as('discordMessageId'))
-    .where('channels.id', '=', channelId)
-    .executeTakeFirst()
+    .selectFrom('backfillSweepCompletions')
+    .innerJoin(
+      'backfillSweeps',
+      'backfillSweeps.id',
+      'backfillSweepCompletions.backfillSweepId'
+    )
+    .select('backfillSweeps.createdAt')
+    .where('backfillSweepCompletions.createdAt', '>', backfilledAt)
+    .where(({ eb, exists, not, or, selectFrom }) => {
+      const queuedChannels = selectFrom('backfillSweepQueuedChannels')
+        .select('backfillSweepQueuedChannels.id')
+        .whereRef(
+          'backfillSweepQueuedChannels.backfillSweepId',
+          '=',
+          'backfillSweeps.id'
+        )
+
+      return eb.and([
+        or([
+          eb('backfillSweepCompletions.queuedChannelCount', '=', 0),
+          exists(queuedChannels),
+        ]),
+        not(
+          exists(
+            queuedChannels.where(
+              'backfillSweepQueuedChannels.channelId',
+              '=',
+              channelId
+            )
+          )
+        ),
+        not(
+          exists(
+            selectFrom('channelUnarchivings')
+              .select('channelUnarchivings.id')
+              .where('channelUnarchivings.channelId', '=', channelId)
+              .whereRef(
+                'channelUnarchivings.createdAt',
+                '>=',
+                'backfillSweeps.createdAt'
+              )
+          )
+        ),
+      ])
+    })
+    .orderBy('backfillSweepCompletions.createdAt', 'desc')
+    .limit(1)
+}
+
+function firstInterruptionSince(settledAt: Expression<string | null>) {
+  const connectedBefore = db()
+    .selectFrom('gatewayConnections')
+    .select(({ fn }) => fn.max('gatewayConnections.createdAt').as('at'))
+    .where('gatewayConnections.createdAt', '<', settledAt)
+
+  return db()
+    .selectFrom(
+      db()
+        .selectFrom('gatewayConnections')
+        .select(({ fn }) =>
+          fn.min<string | null>('gatewayConnections.createdAt').as('at')
+        )
+        .where('gatewayConnections.createdAt', '>=', settledAt)
+        .unionAll(
+          db()
+            .selectFrom('gatewayDisconnections')
+            .select(({ fn }) =>
+              fn<string | null>('max', [
+                settledAt,
+                fn.min('gatewayDisconnections.createdAt'),
+              ]).as('at')
+            )
+            .where('gatewayDisconnections.createdAt', '>=', ({ fn, val }) =>
+              fn.coalesce(connectedBefore, val(''))
+            )
+        )
+        .as('interruptions')
+    )
+    .select(({ fn }) => fn.min<string | null>('interruptions.at').as('at'))
+}
+
+function furthestMessageIdReachedSince(
+  eb: ExpressionBuilder<DB, 'channels'>,
+  settledAt: Expression<string | null>
+) {
+  return eb
+    .selectFrom('backfillRuns')
+    .innerJoin(
+      'backfillRunAdvances',
+      'backfillRunAdvances.backfillRunId',
+      'backfillRuns.id'
+    )
+    .select(({ cast, fn }) =>
+      fn
+        .max<number | null>(
+          cast('backfillRunAdvances.reachedDiscordMessageId', 'integer')
+        )
+        .as('reached')
+    )
+    .whereRef('backfillRuns.channelId', '=', 'channels.id')
+    .where('backfillRuns.createdAt', '>=', ({ fn, val }) =>
+      fn.coalesce(settledAt, val(''))
+    )
+}
+
+function backfillCursorOf(eb: ExpressionBuilder<DB, 'channels'>) {
+  return db()
+    .with(
+      (cte) => cte('backfilled').materialized(),
+      (qb) =>
+        qb.selectNoFrom(newestCompletedBackfillStartOf(eb).as('backfilledAt'))
+    )
+    .with(
+      (cte) => cte('settled').materialized(),
+      (qb) =>
+        qb.selectFrom('backfilled').select(({ fn, ref }) =>
+          fn<string | null>('max', [
+            'backfilled.backfilledAt',
+            fn.coalesce(
+              newestSweepStartVouchingFor({
+                backfilledAt: ref('backfilled.backfilledAt'),
+                channelId: eb.ref('channels.id'),
+              }),
+              'backfilled.backfilledAt'
+            ),
+          ]).as('settledAt')
+        )
+    )
+    .with(
+      (cte) => cte('interrupted').materialized(),
+      (qb) =>
+        qb
+          .selectFrom('settled')
+          .select(({ ref }) => [
+            'settled.settledAt',
+            firstInterruptionSince(ref('settled.settledAt')).as(
+              'interruptedAt'
+            ),
+          ])
+    )
+    .selectFrom('interrupted')
+    .select(({ cast, fn, lit, ref }) => {
+      const interruptedAt = ref('interrupted.interruptedAt')
+      const settledAt = ref('interrupted.settledAt')
+      const newestTrustedMessageId = newestMessageIdOf(eb)
+        .where(settledAt, 'is not', null)
+        .where(({ eb, or }) =>
+          or([
+            eb(interruptedAt, 'is', null),
+            eb('messages.createdAt', '<', interruptedAt),
+          ])
+        )
+
+      return cast<string>(
+        fn('max', [
+          fn.coalesce(
+            cast<number>(newestTrustedMessageId, 'integer'),
+            lit(beforeTheFirstMessage)
+          ),
+          fn.coalesce(
+            furthestMessageIdReachedSince(eb, settledAt),
+            lit(beforeTheFirstMessage)
+          ),
+        ]),
+        'text'
+      ).as('discordMessageId')
+    })
 }
 
 function bySnowflake(one: string, other: string) {
@@ -1266,7 +1457,14 @@ async function storeBackfilledPage(
         )
       }
 
-      return storedMessageCount
+      const reachedDiscordMessageId = lastMessageOfPage(page).discordMessageId
+
+      await trx
+        .insertInto('backfillRunAdvances')
+        .values({ backfillRunId, id: newId(), reachedDiscordMessageId })
+        .execute()
+
+      return { reachedDiscordMessageId, storedMessageCount }
     })
 }
 
@@ -1300,9 +1498,13 @@ const runChannelBackfill = applySchema(
   let reachedTheNewestMessage = false
 
   try {
-    const cursor = await newestBackfillCursor(channel.id)
-    let afterDiscordMessageId =
-      cursor?.discordMessageId ?? discordHistoryBeginningSnowflake
+    const cursor = await db()
+      .selectFrom('channels')
+      .select((eb) => backfillCursorOf(eb).as('discordMessageId'))
+      .$narrowType<{ discordMessageId: string }>()
+      .where('channels.id', '=', channel.id)
+      .executeTakeFirstOrThrow()
+    let afterDiscordMessageId = cursor.discordMessageId
 
     for (let page = 0; page < pageLimit; page += 1) {
       const messages = await fetchChannelHistory({
@@ -1316,11 +1518,13 @@ const runChannelBackfill = applySchema(
         break
       }
 
-      fetchedMessageCount += messages.length
-      storedMessageCount += await storeBackfilledPage(channel.id, messages, {
+      const stored = await storeBackfilledPage(channel.id, messages, {
         backfillRunId: run.id,
         ownerDiscordUserId: context.owner.discordUserId,
       })
+
+      fetchedMessageCount += messages.length
+      storedMessageCount += stored.storedMessageCount
 
       await db()
         .insertInto('backfillRunProgress')
@@ -1332,14 +1536,12 @@ const runChannelBackfill = applySchema(
         })
         .execute()
 
-      const nextCursor = lastMessageOfPage(messages).discordMessageId
-
-      if (nextCursor === afterDiscordMessageId) {
+      if (stored.reachedDiscordMessageId === afterDiscordMessageId) {
         reachedTheNewestMessage = true
         break
       }
 
-      afterDiscordMessageId = nextCursor
+      afterDiscordMessageId = stored.reachedDiscordMessageId
 
       if (messages.length < backfillPageSize) {
         reachedTheNewestMessage = true
@@ -1461,14 +1663,20 @@ function upToDateChannelsAmong(lastMessageIds: ChannelLastMessageId[]) {
     )
     .select('channels.id')
     .where((eb) =>
-      eb.or([
-        eb('listedChannels.lastDiscordMessageId', 'is', null),
-        eb(
-          eb.cast('listedChannels.lastDiscordMessageId', 'integer'),
-          '<=',
-          eb.cast(newestMessageIdOf(eb), 'integer')
-        ),
-      ])
+      eb(
+        eb.cast<number>(backfillCursorOf(eb), 'integer'),
+        '>=',
+        eb.fn<number>('max', [
+          eb.fn.coalesce(
+            eb.cast<number>('listedChannels.lastDiscordMessageId', 'integer'),
+            eb.lit(beforeTheFirstMessage)
+          ),
+          eb.fn.coalesce(
+            eb.cast<number>(newestMessageIdOf(eb), 'integer'),
+            eb.lit(beforeTheFirstMessage)
+          ),
+        ])
+      )
     )
 }
 
@@ -1506,14 +1714,31 @@ const runBackfillSweep = applySchema(
       .map((channel) => channel.id)
 
     await db()
-      .insertInto('backfillSweepCompletions')
-      .values({
-        backfillSweepId: sweep.id,
-        checkedChannelCount: channels.length,
-        id: newId(),
-        queuedChannelCount: channelIds.length,
+      .transaction()
+      .execute(async (trx) => {
+        await trx
+          .insertInto('backfillSweepCompletions')
+          .values({
+            backfillSweepId: sweep.id,
+            checkedChannelCount: channels.length,
+            id: newId(),
+            queuedChannelCount: channelIds.length,
+          })
+          .execute()
+
+        if (channelIds.length === 0) return
+
+        await trx
+          .insertInto('backfillSweepQueuedChannels')
+          .values(
+            channelIds.map((channelId) => ({
+              backfillSweepId: sweep.id,
+              channelId,
+              id: newId(),
+            }))
+          )
+          .execute()
       })
-      .execute()
 
     return {
       backfillSweepId: sweep.id,

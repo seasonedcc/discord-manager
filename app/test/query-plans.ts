@@ -9,6 +9,7 @@ type PlanStep = { id: number; parent: number; detail: string; table?: string }
 
 const subquery = /^(?:CORRELATED )?(?:SCALAR|LIST) SUBQUERY/
 const derivedTable = /^(?:CO-ROUTINE|MATERIALIZE) (\S+)/
+const literalRows = /^SCAN (?:CONSTANT ROW|\d+-ROW VALUES CLAUSE)$/
 const guildTable = 'guilds'
 
 async function statementsRunBy(read: () => Promise<unknown>) {
@@ -102,7 +103,7 @@ function wholeTableReadsBeyond(plan: PlanStep[], allowedScans: string[]) {
       return (
         detail.includes('AUTOMATIC') ||
         (scanned !== undefined &&
-          detail !== 'SCAN CONSTANT ROW' &&
+          !literalRows.test(detail) &&
           ![...derivedTables, ...allowedScans].includes(scanned))
       )
     })

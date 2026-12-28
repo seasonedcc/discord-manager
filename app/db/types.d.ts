@@ -9,6 +9,13 @@ export type Generated<T> = T extends ColumnType<infer S, infer I, infer U>
   ? ColumnType<S, I | undefined, U>
   : ColumnType<T, T | undefined, T>;
 
+export interface BackfillRunAdvances {
+  backfillRunId: string;
+  createdAt: Generated<string>;
+  id: string;
+  reachedDiscordMessageId: string;
+}
+
 export interface BackfillRunCompletions {
   backfillRunId: string;
   createdAt: Generated<string>;
@@ -57,6 +64,13 @@ export interface BackfillSweepFailures {
   backfillSweepId: string;
   createdAt: Generated<string>;
   errorMessage: string;
+  id: string;
+}
+
+export interface BackfillSweepQueuedChannels {
+  backfillSweepId: string;
+  channelId: string;
+  createdAt: Generated<string>;
   id: string;
 }
 
@@ -427,6 +441,7 @@ export interface ThreadCreationSkips {
 }
 
 export interface DB {
+  backfillRunAdvances: BackfillRunAdvances;
   backfillRunCompletions: BackfillRunCompletions;
   backfillRunFailures: BackfillRunFailures;
   backfillRunProgress: BackfillRunProgress;
@@ -434,6 +449,7 @@ export interface DB {
   backfillRunUnreadReactions: BackfillRunUnreadReactions;
   backfillSweepCompletions: BackfillSweepCompletions;
   backfillSweepFailures: BackfillSweepFailures;
+  backfillSweepQueuedChannels: BackfillSweepQueuedChannels;
   backfillSweeps: BackfillSweeps;
   bookmarkAdditions: BookmarkAdditions;
   bookmarkReasonAssignments: BookmarkReasonAssignments;

@@ -55,8 +55,6 @@ const backfillPageLimit = 200
 // scheduler retry, so nothing is still working on it.
 const backfillStallThresholdMinutes = 15
 
-const discordHistoryBeginningSnowflake = '0'
-
 const gatewayHeartbeatIntervalMinutes = 1
 
 // A dropped shard reconnects well inside five minutes, and the daemon writes a
@@ -100,7 +98,6 @@ export {
   backfillStallThresholdMinutes,
   bookmarkReactionEmoji,
   deriveGatewayActivity,
-  discordHistoryBeginningSnowflake,
   gatewayHeartbeatIntervalMinutes,
   gatewaySilenceThresholdMinutes,
   skipped,

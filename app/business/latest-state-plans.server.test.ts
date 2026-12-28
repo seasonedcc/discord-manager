@@ -8,6 +8,7 @@ import {
   recordChannelArchiving,
   recordChannelSnapshot,
   runBackfillSweep,
+  runChannelBackfill,
 } from '~/business/ingestion.server'
 import { listMembers } from '~/business/members.server'
 import { readMessageSendStatus } from '~/business/sending.server'
@@ -15,6 +16,19 @@ import { createThread } from '~/business/threads.server'
 import { createBusyChannelHistory, createBusyGuild } from '~/test/fixtures'
 import { beforeAll, db, describe, it } from '~/test/prelude'
 import { expectEveryPlan } from '~/test/query-plans'
+
+const backfillCursorSteps = [
+  'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=?)',
+  'SEARCH backfill_run_completions EXISTS USING INDEX backfill_run_completions_run_id_created_at_index (backfill_run_id=?)',
+  'SEARCH backfill_sweep_completions USING INDEX backfill_sweep_completions_created_at_index (created_at>?)',
+  'SEARCH backfill_sweep_queued_channels USING INDEX sqlite_autoindex_backfill_sweep_queued_channels_2 (backfill_sweep_id=? AND channel_id=?)',
+  'SEARCH channel_unarchivings USING COVERING INDEX channel_unarchivings_channel_id_created_at_id_index (channel_id=? AND created_at>?)',
+  'SEARCH gateway_connections USING COVERING INDEX gateway_connections_created_at_index (created_at>?)',
+  'SEARCH gateway_disconnections USING COVERING INDEX gateway_disconnections_created_at_index (created_at>?)',
+  'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=? AND created_at>?)',
+  'SEARCH backfill_run_advances USING COVERING INDEX backfill_run_advances_run_id_reached_discord_message_id_index (backfill_run_id=?)',
+  'SEARCH messages USING INDEX messages_channel_id_discord_created_at_index (channel_id=?)',
+]
 
 const latestStateTables = [
   'channel_detail_revisions',
@@ -31,7 +45,9 @@ const latestStateTables = [
   'backfill_run_completions',
   'backfill_run_failures',
   'backfill_run_unread_reactions',
+  'backfill_run_advances',
   'backfill_sweep_completions',
+  'backfill_sweep_queued_channels',
   'channel_topic_changes',
   'channel_topic_clearings',
   'channel_category_changes',
@@ -55,6 +71,7 @@ const unindexedForeignKeyChildren = [
   'thread_creation_skips',
   'backfill_sweep_completions',
   'backfill_sweep_failures',
+  'backfill_sweep_queued_channels',
 ]
 
 const latestChannelDetailsStep =
@@ -253,7 +270,7 @@ describe('listBackfillableChannels', () => {
 })
 
 describe('runBackfillSweep', () => {
-  it('looks up each listed channel’s newest backfill run and newest message instead of reading every one', async () => {
+  it('looks up what each listed channel already has instead of reading every run, sweep and message', async () => {
     const channels = await db()
       .selectFrom('channels')
       .select('discordChannelId')
@@ -278,10 +295,29 @@ describe('runBackfillSweep', () => {
         reaches: [
           ...latestArchivedStateSteps,
           'SEARCH channels USING INDEX sqlite_autoindex_channels_2 (discord_channel_id=?)',
-          'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=?)',
           'SEARCH backfill_run_completions USING COVERING INDEX backfill_run_completions_run_id_created_at_index (backfill_run_id=?)',
-          'SEARCH messages USING INDEX messages_channel_id_discord_created_at_index (channel_id=?)',
+          ...backfillCursorSteps,
         ],
+      }
+    )
+  })
+})
+
+describe('runChannelBackfill', () => {
+  it('looks up where the channel’s backfill resumes', async () => {
+    await expectEveryPlan(
+      () =>
+        fromSuccess(runChannelBackfill)(
+          {
+            channelId: busyGuild.channelIds[0],
+            fetchChannelHistory: async () => [],
+          },
+          busyGuild.context
+        ),
+      {
+        latestStateTables,
+        scanning: ['guilds'],
+        reaches: backfillCursorSteps,
       }
     )
   })
