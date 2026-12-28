@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { setImmediate as letVitestReport } from 'node:timers/promises'
 import type { Result } from 'composable-functions'
+import { type Client, Collection, PermissionsBitField } from 'discord.js'
 import { vi } from 'vitest'
 import { ownerContext } from '~/business/auth.server'
 import {
@@ -22,6 +23,7 @@ import {
   handleGatewayConnected,
   handleGatewayDisconnected,
   handleIncomingMessage,
+  makeChannelHistoryFetcher,
 } from './gateway.server'
 
 const eventsPerSequence = 70
@@ -45,6 +47,7 @@ type SimulatedChannel = {
   isArchived: boolean
   isExcusedUntilItsNextPost: boolean
   isRefused: boolean
+  isRefusedByAnEmptyAnswer: boolean
   isThread: boolean
   messages: BackfilledMessage[]
   name: string
@@ -54,6 +57,19 @@ type QueuedJob = {
   isSweep: boolean
   run: () => Promise<void>
 }
+
+const readWithoutReadMessageHistory = makeChannelHistoryFetcher({
+  channels: {
+    fetch: async () => ({
+      isDMBased: () => false,
+      isTextBased: () => true,
+      isVoiceBased: () => false,
+      messages: { fetch: async () => new Collection() },
+      permissionsFor: () => new PermissionsBitField('ViewChannel'),
+    }),
+  },
+  user: {},
+} as unknown as Client)
 
 let issuedSnowflakes = 0
 
@@ -101,6 +117,7 @@ function openChannel(name: string, { isThread }: { isThread: boolean }) {
     isArchived: false,
     isExcusedUntilItsNextPost: false,
     isRefused: false,
+    isRefusedByAnEmptyAnswer: false,
     isThread,
     messages: writeMessages(5),
     name,
@@ -169,11 +186,8 @@ function simulateDiscord(events: string[]) {
     return channel
   }
 
-  const fetchChannelHistory: FetchChannelHistory = async ({
-    afterDiscordMessageId,
-    discordChannelId,
-    limit,
-  }) => {
+  const fetchChannelHistory: FetchChannelHistory = async (request) => {
+    const { afterDiscordMessageId, discordChannelId, limit } = request
     const channel = channelUnder(discordChannelId)
 
     events.push(`  asks for ${channel.name} after ${afterDiscordMessageId}`)
@@ -181,6 +195,10 @@ function simulateDiscord(events: string[]) {
 
     if (channel.isRefused) {
       channel.isExcusedUntilItsNextPost ||= channel.isArchived
+
+      if (channel.isRefusedByAnEmptyAnswer) {
+        return await readWithoutReadMessageHistory(request)
+      }
 
       throw new ChannelHistoryRefusedError('Missing Access')
     }
@@ -222,6 +240,7 @@ function simulateDiscord(events: string[]) {
     isChannelGone,
     isDown: () => answersLeft === 0,
     observeChannels: () => channels.filter(isActive).map(observe),
+    observeChannelsWithoutMessages: () => [],
     threads,
   }
 }
@@ -306,9 +325,10 @@ async function simulate(seed: number) {
 
   async function changeAccess(channel: SimulatedChannel) {
     channel.isRefused = !channel.isRefused
+    channel.isRefusedByAnEmptyAnswer = channel.isRefused && chance(0.5)
 
     await happen(
-      `Discord ${channel.isRefused ? 'refuses' : 'allows'} reading ${channel.name}`
+      `Discord ${channel.isRefused ? 'refuses' : 'allows'} reading ${channel.name}${channel.isRefusedByAnEmptyAnswer ? ', with an empty answer' : ''}`
     )
   }
 

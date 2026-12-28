@@ -35,9 +35,9 @@ const backfillStatusCopy = {
   },
   nothingReadable: {
     summary:
-      'The last time the bot tried, Discord did not let it read a single channel or thread, so no history is arriving and new messages may be missing too. Whatever was saved before is still in the store.',
+      'The last time the bot tried, Discord did not let it read the history of a single channel or thread, so no history is arriving and new messages may be missing too. Whatever was saved before is still in the store.',
     nextAction:
-      'Ask a server admin to give the bot View Channel and Read Message History in the channels you want it to read, and to add it to any that is a private thread. The ingest daemon tries every active channel again the next time it connects, so restart it with pnpm run ingest to try at once. An archived thread is active again once somebody posts in it.',
+      'Ask a server admin to give the bot View Channel and Read Message History in the channels you want it to read, Connect too where one is a voice channel, and to add it to any that is a private thread. The ingest daemon tries every active channel again the next time it connects, so restart it with pnpm run ingest to try at once. An archived thread is active again once somebody posts in it.',
   },
   reactionsUnread: {
     summary:
@@ -58,9 +58,9 @@ const backfillStatusCopy = {
   },
   unavailable: {
     summary:
-      'Discord did not let the bot read the channels listed under unavailableChannelNames the last time it tried. That is usually a permission somebody set, not a backfill that broke. Every other channel finished pulling its history, and whatever was saved from the unavailable ones before is still in the store.',
+      'Discord did not let the bot read the history of the channels listed under unavailableChannelNames the last time it tried. That is usually a permission somebody set, not a backfill that broke. Every other channel finished pulling its history, and whatever was saved from the unavailable ones is still in the store.',
     nextAction:
-      'Nothing to fix unless you expected the bot to read those channels. If you did, ask a server admin to give the bot View Channel and Read Message History there, and to add it to any that is a private thread. The ingest daemon tries again the next time it connects. An archived thread needs one more step before that: once the bot has access, somebody has to post in it.',
+      'Nothing to fix unless you expected the bot to read those channels. If you did, ask a server admin to give the bot View Channel and Read Message History there, Connect too where one is a voice channel, and to add it to any that is a private thread. The ingest daemon tries again the next time it connects. An archived thread needs one more step before that: once the bot has access, somebody has to post in it.',
   },
 } satisfies Record<BackfillStatus, IngestionGuidance>
 

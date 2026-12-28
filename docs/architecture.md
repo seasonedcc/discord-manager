@@ -318,7 +318,8 @@ what tells its rows apart where a parent's rows are one set read whole
   latest rows says whether Discord currently has the thread archived, and no rows at all
   means it never was. Only threads ever get rows.
 - `channel_removals` — existence is state, and one row per channel: Discord announced that
-  the channel was deleted, or answered that it no longer exists.
+  the channel was deleted, answered that it no longer exists, or listed it as a kind that
+  holds no messages.
 - `member_detail_revisions` — username, displayName.
 - `message_revisions` — full content snapshot; the first revision lands with ingestion,
   one more per observed edit. Never an `editedAt` column.
@@ -403,7 +404,7 @@ skip-reason enum; no shared framework, no shared enums:
   `...completions` / `...failures` / `...refusals` / `...unread_reactions` — REST history
   backfills. An advance names the last message of a page and is written in the transaction
   that stores the page, so a later run can resume from it. A refusal sits beside the failure
-  of a run Discord answered with "this history cannot be read". It tells the sweep and the
+  of a run that was not allowed to read the history. It tells the sweep and the
   scheduler that asking again changes nothing, and the reading that the channel is
   `unavailable` rather than `failed`. Each channel's newest run gives a state, and the
   reading rolls those states up worst-first into counts, the names of the channels whose
@@ -667,7 +668,8 @@ partials for reactions on uncached messages). Handlers translate events to busin
 - channel/thread create/update/delete → channel revisions/removals, plus the archiving or
   unarchiving event when a thread's archived state changed. A thread's deletion is read off
   the gateway payload through `client.ws`: discord.js emits no `threadDelete` for a thread
-  missing from its cache, and an archived thread is missing from it after every restart
+  missing from its cache, and an archived thread is missing from it after every restart.
+  Only a channel that holds messages is recorded — see below
 
 A fresh identify (`shardReady`) and a resume (`shardResume`) both enqueue the gap sweep,
 `backfillIngestedChannels`; the sweep asks the scheduler to keep only one waiting copy of
@@ -707,6 +709,22 @@ leave the other's drops unrecorded. `shardError` records nothing — an error th
 the link closes it too and therefore already arrives as one of those two, and an error
 that leaves the link standing is not a drop at all.
 
+### Only channels that hold messages are stored
+
+A category, a forum and a media channel hold no messages of their own: what somebody posts in
+a forum is a thread. Stored as a channel, one of them would sit in `channels_list`, and its
+backfill would complete without asking Discord anything. `holdsMessages` in
+`app/ingest/gateway.server.ts` is the one rule, and the startup snapshot, the channel
+listeners and the listing the sweep reads all follow it. A text channel keeps the name of its
+category either way, because that comes from the channel's own parent.
+
+Earlier versions stored the ones created or edited while the bot was connected. Every
+connection records a `channel_removals` row for each stored channel that discord.js holds as a
+kind without messages, once. That cannot take back a channel that becomes readable later:
+Discord converts only between text and announcement channels, and a channel's type stays
+visible even when the bot may not view the channel. A channel missing from the cache, or of a
+kind discord.js does not know, proves nothing and is left alone.
+
 ### Where a backfill resumes
 
 Live messages and backfilled ones land in the same table, so the newest message stored for a
@@ -745,7 +763,10 @@ known to be stored**, derived at query time by `backfillCursorOf` in three steps
   later live message in the same channel is stored. A failed message write does not stop the
   daemon: a message that can never be stored would stop it again on every start. A gap that
   an earlier version skipped may stay skipped too, except in a channel that never completed
-  a run.
+  a run. One such gap follows an empty run that an earlier version completed without Read
+  Message History: once a live message was stored there, the cursor is past everything older.
+  Nothing tells that run from one in a channel whose messages were all deleted. Where no live
+  message was stored, the cursor is still at the beginning and the history does arrive.
 
 ### A sweep backfills only what may be missing something
 
@@ -769,10 +790,10 @@ and that run is what clears it.
 - **The listing is read inside the job.** The scheduler keeps the *older* of two waiting
   sweeps, so a listing captured when the first reconnect enqueued it would not know what was
   posted before the second. The payload carries the function that reads the listing instead.
-- **A null last message id reads as nothing ever posted.** Channels that hold no messages of
-  their own — categories, forums — are reported as null too, whatever Discord sends: a
-  forum's `last_message_id` is the id of its newest thread, not of a message. Such a channel
-  gets its first run and then stays quiet.
+- **A null last message id reads as nothing ever posted.** Such a channel gets its first run
+  and then stays quiet.
+- **Channels that hold no messages stay out of the listing.** A forum's `last_message_id` is
+  the id of its newest thread, not of a message.
 - **A kind of channel discord.js does not know stays out of the listing.** `fetch()` hands it
   over as null; reading it would throw, and every sweep would fall back to every channel.
 - **An id the store can never reach costs a run per sweep.** Discord keeps pointing at a
@@ -828,6 +849,18 @@ rule it would be retried on every reconnect forever.
   Permissions (50013), on the channel or on its messages. `makeChannelHistoryFetcher` turns
   those three into a `ChannelHistoryRefusedError`; anything else, a 500 or a timeout included,
   stays a failure the scheduler retries.
+- **A missing permission is a refusal too, before anything is asked.** Without Read Message
+  History, Discord answers with an empty list instead of an error. That would complete the
+  run and settle the channel, and the next live message would move the cursor past history
+  nobody read. So `mayNotReadHistory` checks the bot's own permissions before every page. A
+  voice channel also requires Connect, and Discord does not document what it answers without
+  it, so the check covers both. discord.js keeps the bot's roles and the channel's
+  overwrites current from gateway events that need no extra intent, and a thread takes its
+  parent's permissions. When it cannot tell, as for a thread whose parent is not cached, the
+  bot asks Discord as usual. One gap is left: an empty answer that arrives before the event
+  that took the permission away still completes the run.
+- **A channel that holds no messages is refused as well**, so no run ever completes without
+  having asked Discord.
 - **A refused run is recorded and not retried.** It writes its failure row and a
   `backfill_run_refusals` row together, and `ingestion_status` names the channel as
   `unavailable`. A channel that is not archived stays in the sweep and gets one attempt per
@@ -1013,7 +1046,7 @@ plain data, and written in the same transaction as the revision they belong to.
   earlier one could not read. The state has its own copy and its own
   `reactionsUnreadChannelNames`, ranked below `running` and above `completed`, and the next
   completed run that reads everything clears it.
-- **A channel Discord does not let the bot read is `unavailable`, not `failed`.** Somebody
+- **A channel whose history the bot may not read is `unavailable`, not `failed`.** Somebody
   decided what the bot may see, and the owner may not be the one who can change it, so a
   warning on every reading would only teach the owner to ignore them. The tool description
   asks for one mention, unless the owner expected the bot to read the channel. The refusal
@@ -1021,7 +1054,8 @@ plain data, and written in the same transaction as the revision they belong to.
   `unavailableChannelNames`. It ranks below `reactionsUnread` and above `completed`: whatever
   needs the owner speaks first, and a store that is missing a channel never claims every
   channel finished. What is left in `failed` is an error the next connection tries again, so
-  that copy promises the retry and names no permission.
+  that copy promises the retry and names no permission. The copy speaks of the channel's
+  history, because live messages still arrive where only Read Message History is missing.
 - **When Discord refused everything, the status is `nothingReadable`.** A bot invited without
   View Channel is refused everywhere, and "nothing to fix" would hide a store that collects
   nothing. The status needs one `unavailable` channel and no channel or thread, archived or

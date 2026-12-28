@@ -1,9 +1,11 @@
 import type { Result } from 'composable-functions'
 import type {
+  Channel,
   Client,
   Emoji,
   GatewayThreadDeleteDispatchData,
   GuildBasedChannel,
+  GuildTextBasedChannel,
   Message,
   MessageReaction,
   PartialMessage,
@@ -14,6 +16,7 @@ import {
   GatewayDispatchEvents,
   MessageFlags,
   MessageType,
+  PermissionFlagsBits,
   RESTJSONErrorCodes,
   ReactionType,
 } from 'discord.js'
@@ -57,6 +60,11 @@ type ObservedChannel = z.input<typeof recordChannelSnapshotSchema> & {
   archived?: boolean
   discordGuildId: string
 }
+
+type ObservedChannelReference = Pick<
+  ObservedChannel,
+  'discordChannelId' | 'discordGuildId'
+>
 
 type ObservedMessage = z.input<typeof recordIncomingMessageSchema> & {
   channel: ObservedChannel
@@ -243,9 +251,7 @@ async function handleChannelSnapshot(channel: ObservedChannel) {
   return snapshot
 }
 
-async function handleChannelRemoval(
-  channel: Pick<ObservedChannel, 'discordChannelId' | 'discordGuildId'>
-) {
+async function handleChannelRemoval(channel: ObservedChannelReference) {
   if (!belongsToTheOwnersGuild(channel.discordGuildId)) return
 
   return await recordChannelRemoval(
@@ -330,6 +336,7 @@ async function handleGatewayConnected({
   fetchLastMessageIds,
   isChannelGone,
   observeChannels,
+  observeChannelsWithoutMessages,
 }: {
   botDiscordUserId?: string
   fetchActiveThreadDiscordChannelIds: () => Promise<string[] | undefined>
@@ -337,6 +344,7 @@ async function handleGatewayConnected({
   fetchLastMessageIds: FetchLastMessageIds
   isChannelGone: IsChannelGone
   observeChannels: () => ObservedChannel[]
+  observeChannelsWithoutMessages: () => ObservedChannelReference[]
 }) {
   const connection = await recordedOrStopTheDaemon(
     'The bot connected to Discord',
@@ -350,6 +358,10 @@ async function handleGatewayConnected({
 
   for (const channel of observeChannels()) {
     await handleChannelSnapshot(channel)
+  }
+
+  for (const channel of observeChannelsWithoutMessages()) {
+    await handleChannelRemoval(channel)
   }
 
   if (activeThreadDiscordChannelIds) {
@@ -407,6 +419,19 @@ function asChannelHistoryError(error: unknown) {
   return new ChannelHistoryRefusedError(error.message)
 }
 
+function holdsMessages(channel: Channel): channel is GuildTextBasedChannel {
+  return !channel.isDMBased() && channel.isTextBased()
+}
+
+function mayNotReadHistory(client: Client, channel: GuildTextBasedChannel) {
+  const permissions = client.user && channel.permissionsFor(client.user)
+  const required = channel.isVoiceBased()
+    ? [PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.Connect]
+    : PermissionFlagsBits.ReadMessageHistory
+
+  return permissions?.has(required) === false
+}
+
 async function fetchMessagesAfter(
   client: Client,
   {
@@ -418,7 +443,15 @@ async function fetchMessagesAfter(
   try {
     const channel = await client.channels.fetch(discordChannelId)
 
-    if (!channel?.isTextBased()) return []
+    if (!channel || !holdsMessages(channel)) {
+      throw new ChannelHistoryRefusedError('The channel holds no messages')
+    }
+
+    if (mayNotReadHistory(client, channel)) {
+      throw new ChannelHistoryRefusedError(
+        'The bot lacks a permission that reading the history requires'
+      )
+    }
 
     const messages = await channel.messages.fetch({
       after: afterDiscordMessageId,
@@ -466,11 +499,10 @@ function makeLastMessageIdsFetcher(client: Client): FetchLastMessageIds {
 
     return [...channels.values(), ...threads.values()]
       .filter((channel) => channel !== null)
+      .filter(holdsMessages)
       .map((channel) => ({
         discordChannelId: channel.id,
-        lastDiscordMessageId: channel.isTextBased()
-          ? channel.lastMessageId
-          : null,
+        lastDiscordMessageId: channel.lastMessageId,
       }))
   }
 }
@@ -512,11 +544,12 @@ function observeChannel(channel: GuildBasedChannel): ObservedChannel {
 }
 
 function observableChannels(client: Client): ObservedChannel[] {
+  return client.channels.cache.filter(holdsMessages).map(observeChannel)
+}
+
+function channelsWithoutMessages(client: Client): ObservedChannelReference[] {
   return client.channels.cache
-    .filter(
-      (channel): channel is GuildBasedChannel =>
-        !channel.isDMBased() && channel.isTextBased()
-    )
+    .filter((channel) => !channel.isDMBased() && !holdsMessages(channel))
     .map(observeChannel)
 }
 
@@ -555,6 +588,7 @@ function registerGatewayListeners(
       fetchLastMessageIds,
       isChannelGone,
       observeChannels: () => observableChannels(client),
+      observeChannelsWithoutMessages: () => channelsWithoutMessages(client),
     })
   }
 
@@ -652,11 +686,13 @@ function registerGatewayListeners(
   })
 
   client.on(Events.ChannelCreate, async (channel) => {
+    if (!holdsMessages(channel)) return
+
     await handleChannelSnapshot(observeChannel(channel))
   })
 
   client.on(Events.ChannelUpdate, async (_oldChannel, newChannel) => {
-    if (newChannel.isDMBased()) return
+    if (!holdsMessages(newChannel)) return
 
     await handleChannelSnapshot(observeChannel(newChannel))
   })
