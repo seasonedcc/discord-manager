@@ -38,6 +38,7 @@ const botRoleId = '400000000000000002'
 type DiscordChannel = {
   hiddenAnswer?: { code: number; message: string; status: number }
   id: string
+  isArchived?: boolean
   isHidden?: boolean
   messageIds: string[]
   name: string
@@ -101,6 +102,8 @@ function discordHolding(...channels: DiscordChannel[]) {
       ? isHidden(parent)
       : channel.isHidden === true
   }
+  const isActiveThread = (channel: DiscordChannel) =>
+    isThread(channel) && !channel.isArchived && !isHidden(channel)
   const fullPayloadOf = (channel: DiscordChannel) => ({
     flags: 0,
     guild_id: guildId,
@@ -113,7 +116,10 @@ function discordHolding(...channels: DiscordChannel[]) {
     topic: channel.topic,
     type: channel.type,
     ...(isThread(channel) && {
-      thread_metadata: { archive_timestamp: null, archived: false },
+      thread_metadata: {
+        archive_timestamp: null,
+        archived: channel.isArchived === true,
+      },
     }),
   })
   const gatewayPayloadOf = (channel: DiscordChannel) =>
@@ -167,9 +173,7 @@ function discordHolding(...channels: DiscordChannel[]) {
         return {
           has_more: false,
           members: [],
-          threads: channels
-            .filter((channel) => isThread(channel) && !isHidden(channel))
-            .map(fullPayloadOf),
+          threads: channels.filter(isActiveThread).map(fullPayloadOf),
         }
       }
 
@@ -252,9 +256,7 @@ function discordHolding(...channels: DiscordChannel[]) {
             ).toString(),
           },
         ],
-        threads: channels
-          .filter((channel) => isThread(channel) && !isHidden(channel))
-          .map(fullPayloadOf),
+        threads: channels.filter(isActiveThread).map(fullPayloadOf),
         unavailable: false,
       })
       Object.assign(client, { user: client.users.cache.get(botDiscordUserId) })
@@ -265,6 +267,7 @@ function discordHolding(...channels: DiscordChannel[]) {
     async function post(channel: DiscordChannel) {
       const messageId = nextSnowflake()
 
+      channel.isArchived = false
       channel.messageIds.push(messageId)
       await dispatch(
         GatewayDispatchEvents.MessageCreate,
@@ -274,6 +277,10 @@ function discordHolding(...channels: DiscordChannel[]) {
 
     return {
       announce,
+      archive: async (thread: DiscordChannel) => {
+        thread.isArchived = true
+        await announce(thread, GatewayDispatchEvents.ThreadUpdate)
+      },
       asked,
       connect,
       dispatch,
@@ -292,7 +299,10 @@ function discordHolding(...channels: DiscordChannel[]) {
           guild_id: guildId,
           members: [],
           threads: channels
-            .filter(({ parentId }) => parentId === channel.id)
+            .filter(
+              ({ isArchived, parentId }) =>
+                !isArchived && parentId === channel.id
+            )
             .map(fullPayloadOf),
         })
       },
@@ -377,6 +387,21 @@ function storedUnder({ id }: DiscordChannel) {
     .select('channelRemovals.id as removalId')
     .where('channels.discordChannelId', '=', id)
     .execute()
+}
+
+function categoriesStoredFor({ id }: DiscordChannel) {
+  return db()
+    .selectFrom('channelCategoryChanges')
+    .innerJoin('channels', 'channels.id', 'channelCategoryChanges.channelId')
+    .select('channelCategoryChanges.category')
+    .where('channels.discordChannelId', '=', id)
+    .execute()
+}
+
+async function countSweeps() {
+  const sweeps = await db().selectFrom('backfillSweeps').select('id').execute()
+
+  return sweeps.length
 }
 
 async function saveAsAnEarlierVersionDid(channel: DiscordChannel) {
@@ -589,6 +614,30 @@ describe('registerGatewayListeners', () => {
     })
   })
 
+  it('brings back what a finished archived thread missed while its channel was hidden, once somebody posts in it again', async () => {
+    const known = aChannel()
+    const thread = aThreadOf(known)
+    const bot = await discordHolding(known, thread).startTheBot()
+
+    await bot.connect()
+    await bot.archive(thread)
+    await runEveryJob()
+    await bot.hide(known)
+    await runEveryJob()
+
+    thread.messageIds.push(nextSnowflake())
+    await bot.reveal(known)
+    await runEveryJob()
+    await bot.post(thread)
+    await bot.connect()
+    await runEveryJob()
+
+    expect(await readMessagesOf(thread)).toEqual({
+      channelNames: [thread.name],
+      messageIds: thread.messageIds,
+    })
+  })
+
   it.each([{ first: 'the channel' }, { first: 'the thread list' }])(
     'finds the threads of a channel the bot has never seen when $first arrives first',
     async ({ first }) => {
@@ -629,6 +678,7 @@ describe('registerGatewayListeners', () => {
 
       expect(await listedNames()).toEqual([open.name])
       expect(await categoryOf(open)).toBeUndefined()
+      expect(await categoriesStoredFor(open)).toEqual([])
 
       if (first === 'the channel') await bot.reveal(secret)
 
@@ -640,6 +690,40 @@ describe('registerGatewayListeners', () => {
       expect(await categoryOf(secret)).toBe(category.name)
     }
   )
+
+  it('does not look for missed messages when a channel is only renamed', async () => {
+    const open = aChannel()
+    const bot = await discordHolding(open).startTheBot()
+
+    await bot.connect()
+    await runEveryJob()
+
+    const sweeps = await countSweeps()
+
+    open.name = `renamed-${open.id}`
+    await bot.announce(open)
+    await runEveryJob()
+
+    expect(await listedNames()).toEqual([open.name])
+    expect(await countSweeps()).toBe(sweeps)
+  })
+
+  it('does nothing when another server hides a channel or shows it', async () => {
+    const elsewhere = aChannel()
+    const bot = await discordHolding(elsewhere).startTheBot()
+
+    await bot.connect()
+    await runEveryJob()
+    discordHolding()
+
+    const sweeps = await countSweeps()
+
+    await bot.hide(elsewhere)
+    await bot.reveal(elsewhere)
+    await runEveryJob()
+
+    expect(await countSweeps()).toBe(sweeps)
+  })
 
   it('gives a channel an earlier version renamed to the placeholder its name back, before and after it connects', async () => {
     const open = aChannel()

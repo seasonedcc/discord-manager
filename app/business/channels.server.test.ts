@@ -72,6 +72,45 @@ describe('listChannels', () => {
     ])
   })
 
+  it('keeps the name and the category a channel had before Discord hid them', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({
+      category: 'Product',
+      guildId: guild.id,
+      name: 'roadmap',
+    })
+
+    await createChannel({ guildId: guild.id, name: '___hidden___' })
+    await db()
+      .insertInto('channelDetailRevisions')
+      .values({
+        channelId: channel.id,
+        createdAt: '2099-01-01T00:00:00.000Z',
+        id: newId(),
+        isThread: 0,
+        name: '___hidden___',
+      })
+      .execute()
+    await db()
+      .insertInto('channelCategoryChanges')
+      .values({
+        category: '___hidden___',
+        channelId: channel.id,
+        createdAt: '2099-01-01T00:00:00.000Z',
+        id: newId(),
+      })
+      .execute()
+
+    const { channels } = await fromSuccess(listChannels)(
+      {},
+      await ownerContext({ guildId: guild.id })
+    )
+
+    expect(channels).toMatchObject([
+      { category: 'Product', channelId: channel.id, name: 'roadmap' },
+    ])
+  })
+
   it('leaves out the attributes a channel never had', async () => {
     const guild = await createGuild()
     const channel = await createChannel({ guildId: guild.id, name: 'loose' })

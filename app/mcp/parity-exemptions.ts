@@ -27,7 +27,7 @@ const parityExemptions: ParityExemption[] = [
   {
     functionName: 'ingestion.backfillIngestedChannels',
     reason:
-      'A scheduler job the ingest daemon runs on startup and after every reconnect, enqueuing a backfill for each channel that may be missing something. The owner reads what it produced through ingestion_status.',
+      'A scheduler job the ingest daemon runs on startup, after every reconnect and when Discord hides a channel from the bot or shows it one, enqueuing a backfill for each channel that may be missing something. The owner reads what it produced through ingestion_status.',
   },
   {
     functionName: 'ingestion.listBackfillableChannels',

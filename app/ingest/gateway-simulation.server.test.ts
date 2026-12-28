@@ -477,7 +477,7 @@ async function simulate(seed: number) {
       weight: 5,
     },
     { happen: () => archive(oneOf(discord.threads)), weight: 6 },
-    { happen: () => changeAccess(oneOf(discord.channels)), weight: 1 },
+    { happen: () => changeAccess(oneOf(discord.channels)), weight: 2 },
     { happen: connect, weight: 3 },
     { happen: disconnect, weight: 2 },
     { happen: kill, weight: 1 },

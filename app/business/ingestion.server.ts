@@ -1364,6 +1364,15 @@ function firstInterruptionSince({
             .where('backfillRuns.createdAt', '>=', settledAt)
             .where(runWasRefused)
         )
+        .unionAll(
+          db()
+            .selectFrom('channelUnarchivings')
+            .select(({ fn }) =>
+              fn.min<string | null>('channelUnarchivings.createdAt').as('at')
+            )
+            .where('channelUnarchivings.channelId', '=', channelId)
+            .where('channelUnarchivings.createdAt', '>=', settledAt)
+        )
         .as('interruptions')
     )
     .select(({ fn }) => fn.min<string | null>('interruptions.at').as('at'))

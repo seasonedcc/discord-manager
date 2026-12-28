@@ -42,6 +42,8 @@ import {
 import { nextDiscordId } from '../discord-ids'
 import { waitForTheStoreClockToTick } from './clock'
 
+const channelObfuscatedFlag = 1 << 17
+
 type SeededMember = {
   discordUserId: string
   displayName: string
@@ -60,6 +62,7 @@ type SeededChannel = {
 
 type ScriptedChannel = {
   flags: ChannelFlagsBitField
+  guild: { channels: { cache: Collection<string, unknown> }; id: string }
   guildId: string
   id: string
   isDMBased: () => boolean
@@ -202,9 +205,12 @@ function scriptChannel({
   holdsMessages: boolean
   name: string
 }): ScriptedChannel {
+  const guildId = ownerContext().owner.guildId
+
   return {
     flags: new ChannelFlagsBitField(),
-    guildId: ownerContext().owner.guildId,
+    guild: { channels: { cache: new Collection() }, id: guildId },
+    guildId,
     id: discordChannelId,
     isDMBased: () => false,
     isTextBased: () => holdsMessages,
@@ -216,6 +222,29 @@ function scriptChannel({
 
 async function createInDiscord(channel: ScriptedChannel) {
   await dispatchFromTheGateway(Events.ChannelCreate, { happening: [channel] })
+}
+
+function hiddenFromTheBot(channel: ScriptedChannel): ScriptedChannel {
+  return {
+    ...channel,
+    flags: new ChannelFlagsBitField(channelObfuscatedFlag),
+    name: '___hidden___',
+  }
+}
+
+async function updateInDiscord(before: ScriptedChannel, now: ScriptedChannel) {
+  now.guild.channels.cache.set(now.id, now)
+  await dispatchFromTheGateway(Events.ChannelUpdate, {
+    happening: [before, now],
+  })
+}
+
+async function hideFromTheBot(channel: ScriptedChannel) {
+  await updateInDiscord(channel, hiddenFromTheBot(channel))
+}
+
+async function showToTheBot(channel: ScriptedChannel) {
+  await updateInDiscord(hiddenFromTheBot(channel), channel)
 }
 
 async function observeChannel({
@@ -648,6 +677,8 @@ const feed = {
   disconnectGateway,
   draftHistory,
   editMessage,
+  hiddenFromTheBot,
+  hideFromTheBot,
   identifyAsBot,
   lookUpRefusedThreads,
   loseChannel,
@@ -657,6 +688,7 @@ const feed = {
   reactToMessage,
   reconnectGateway,
   scriptChannel,
+  showToTheBot,
   sweepChannels,
   undoReaction,
 }

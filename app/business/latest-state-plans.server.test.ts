@@ -30,6 +30,7 @@ const backfillCursorSteps = [
   'SEARCH gateway_disconnections USING COVERING INDEX gateway_disconnections_created_at_index (created_at>?)',
   'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=? AND created_at>?)',
   'SEARCH backfill_run_refusals EXISTS USING INDEX backfill_run_refusals_run_id_created_at_index (backfill_run_id=?)',
+  'SEARCH channel_unarchivings USING COVERING INDEX channel_unarchivings_channel_id_created_at_id_index (channel_id=? AND created_at>?)',
   'SEARCH backfill_run_advances USING COVERING INDEX backfill_run_advances_run_id_reached_discord_message_id_index (backfill_run_id=?)',
   'SEARCH messages USING INDEX messages_channel_id_discord_created_at_index (channel_id=?)',
 ]

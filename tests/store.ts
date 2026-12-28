@@ -61,8 +61,27 @@ function buildStoreOfABotStillRetrying(
   store.close()
 }
 
+function buildStoreOfABotThatSeesNoChannel(databasePath: string) {
+  buildFreshStore(databasePath)
+
+  const store = new Database(databasePath)
+  const sweepId = newId()
+
+  store.prepare('insert into gateway_connections (id) values (?)').run(newId())
+  store.prepare('insert into backfill_sweeps (id) values (?)').run(sweepId)
+  store
+    .prepare(
+      `insert into backfill_sweep_completions
+        (id, backfill_sweep_id, checked_channel_count, queued_channel_count)
+      values (?, ?, 0, 0)`
+    )
+    .run(newId(), sweepId)
+  store.close()
+}
+
 export {
   buildFreshStore,
   buildStoreOfABotStillRetrying,
+  buildStoreOfABotThatSeesNoChannel,
   keepEveryoneElseFromWriting,
 }
