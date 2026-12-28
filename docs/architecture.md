@@ -608,9 +608,14 @@ derivation, and `readGatewayActivity` skips the per-channel backfill reading a p
 for. It looks for the store file before touching `db()`, because opening a missing store
 creates it, and `db:import` refuses to restore over a file that exists.
 
-SIGTERM and SIGINT close the listener and every connection with nothing left to answer, and
-then the process ends once its work runs out rather than by an explicit exit. A send whose
-client already hung up therefore still reaches its recorded outcome.
+SIGTERM and SIGINT close the listener and every connection with nothing left to answer. The
+others close as their last answer is delivered whole, however slowly the client reads it, and
+anything asked on them after the signal goes unanswered, so no client can hold the stop by
+asking again. The listener is closed through `net.Server`'s own `close`, because
+`http.Server`'s also drops connections it considers idle, and an answer handed over but still
+being downloaded counts as idle there. The process then ends once its work runs out rather
+than by an explicit exit, so a send whose client already hung up still reaches its recorded
+outcome.
 
 ## Ingestion design
 

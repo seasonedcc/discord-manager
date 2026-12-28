@@ -6,6 +6,7 @@ import {
   type ServerResponse,
   createServer,
 } from 'node:http'
+import { Server as NetworkServer, type Socket } from 'node:net'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { fromSuccess } from 'composable-functions'
 import { ownerContext } from '~/business/auth.server'
@@ -109,18 +110,22 @@ async function answerHealth(
 }
 
 function makeHttpServer(token: string) {
-  let unansweredCount = 0
+  const unanswered = new Map<Socket, Set<ServerResponse>>()
 
   function hangUpWhereAnswered() {
-    if (unansweredCount > 0) return server.closeIdleConnections()
-
-    server.closeAllConnections()
+    for (const [connection, responses] of unanswered) {
+      if (responses.size === 0) connection.destroy()
+    }
   }
 
   const server = createServer(async (request, response) => {
-    unansweredCount += 1
+    if (!server.listening) return
+
+    const responses = unanswered.get(request.socket)
+
+    responses?.add(response)
     response.once('close', () => {
-      unansweredCount -= 1
+      responses?.delete(response)
 
       if (!server.listening) hangUpWhereAnswered()
     })
@@ -149,8 +154,13 @@ function makeHttpServer(token: string) {
     }
   })
 
+  server.on('connection', (connection) => {
+    unanswered.set(connection, new Set())
+    connection.once('close', () => unanswered.delete(connection))
+  })
+
   function stop() {
-    server.close()
+    NetworkServer.prototype.close.call(server)
     hangUpWhereAnswered()
   }
 

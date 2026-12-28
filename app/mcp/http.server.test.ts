@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { once } from 'node:events'
+import { on, once } from 'node:events'
 import { copyFileSync, existsSync, writeFileSync } from 'node:fs'
 import { type RequestOptions, request as sendRequest } from 'node:http'
 import { type AddressInfo, connect } from 'node:net'
 import * as path from 'node:path'
+import { json, text } from 'node:stream/consumers'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { env } from '~/env.server'
 import { newId } from '~/framework/db.server'
@@ -313,5 +314,69 @@ describe('makeHttpServer', () => {
     stop()
 
     await closed
+  })
+
+  it('stops while a connection it already answered is kept open', async () => {
+    const { origin, server, stop } = await serve()
+    const response = await fetch(`${origin}/mcp`, listToolsRequest())
+
+    await response.json()
+
+    const closed = once(server, 'close')
+
+    stop()
+
+    await closed
+  })
+
+  it('delivers an answer still being downloaded before it stops', async () => {
+    const { port, server, stop } = await serve()
+    const { headers, method } = listToolsRequest()
+    const request = sendRequest({ headers, method, path: '/mcp', port })
+
+    request.end(
+      JSON.stringify(
+        Array.from({ length: 500 }, (_, id) => ({
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/list',
+        }))
+      )
+    )
+
+    const [response] = await once(request, 'response')
+    const closed = once(server, 'close')
+
+    stop()
+
+    expect(await json(response)).toHaveLength(500)
+
+    await closed
+  })
+
+  it('answers all a connection had asked for, and nothing it asks once stopping', async () => {
+    const { port, server, stop } = await serve()
+    const { body, headers } = listToolsRequest()
+    const asked = [
+      'POST /mcp HTTP/1.1',
+      'host: 127.0.0.1',
+      `content-length: ${body.length}`,
+      ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`),
+      '',
+      body,
+    ].join('\r\n')
+    const connection = connect(port, '127.0.0.1')
+    const answers = text(connection)
+    const requests = on(server, 'request')
+
+    connection.write(asked + asked.slice(0, -1))
+
+    await requests.next()
+    await requests.next()
+
+    stop()
+    connection.write(asked.slice(-1) + asked)
+
+    expect((await answers).match(/HTTP\/1\.1 200 OK/g)).toHaveLength(2)
   })
 })
