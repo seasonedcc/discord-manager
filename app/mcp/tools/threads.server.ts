@@ -64,6 +64,7 @@ const threadsTools: McpTool[] = [
     description:
       'Create a public thread as your bot, either anchored on a message the bot has ingested (`messageId`) or standing on its own in a channel (`channelId`) — one of the two, never both. Answers with `thread`, whose `status` must be read: created means the thread is live in Discord, skipped means none was created and `reason` says why, failed means Discord refused it or could not be reached. A created thread comes back with a `channelId` of its own — pass that straight to messages_send to post into the thread, which is how several messages stay together instead of interleaving with the rest of the channel. It shows up in channels_list immediately, filed under the name of the channel it hangs in. Discord archives a thread after 7 days without a message, and a new message brings it back. Read `summary` and `nextAction` to the owner rather than creating it again.',
     inputSchema: createThreadSchema,
+    readOnly: false,
     wraps: ['threads.createThread'],
     execute: (input, context) =>
       createThread(openThroughDiscord)(input, context),

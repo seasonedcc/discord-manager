@@ -16,13 +16,16 @@ import { registeredTools } from '~/mcp/registry.server'
 const serverInfo = { name: 'discord-manager', version: '0.1.0' }
 
 function listTools(): Tool[] {
-  return registeredTools.map(({ description, inputSchema, name }) => ({
-    name,
-    description,
-    inputSchema: z.toJSONSchema(inputSchema, {
-      io: 'input',
-    }) as Tool['inputSchema'],
-  }))
+  return registeredTools.map(
+    ({ description, inputSchema, name, readOnly }) => ({
+      name,
+      description,
+      inputSchema: z.toJSONSchema(inputSchema, {
+        io: 'input',
+      }) as Tool['inputSchema'],
+      annotations: { readOnlyHint: readOnly },
+    })
+  )
 }
 
 function toToolResult(result: Result<unknown>): CallToolResult {
@@ -58,7 +61,7 @@ async function callTool(
   return toToolResult(await tool.execute(request.arguments ?? {}, context))
 }
 
-async function startMcpServer() {
+function makeMcpServer() {
   const server = new Server(serverInfo, { capabilities: { tools: {} } })
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
@@ -69,9 +72,11 @@ async function startMcpServer() {
     callTool(params, ownerContext())
   )
 
-  await server.connect(new StdioServerTransport())
-
   return server
 }
 
-export { callTool, listTools, startMcpServer }
+async function startMcpServer() {
+  await makeMcpServer().connect(new StdioServerTransport())
+}
+
+export { callTool, listTools, makeMcpServer, startMcpServer }

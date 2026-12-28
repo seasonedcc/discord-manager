@@ -18,6 +18,24 @@ describe('listTools', () => {
     expect(undescribed).toEqual([])
   })
 
+  it('marks as read-only every tool but the nine that change something', () => {
+    const changing = listTools()
+      .filter(({ annotations }) => annotations?.readOnlyHint !== true)
+      .map(({ annotations, name }) => [name, annotations?.readOnlyHint])
+
+    expect(Object.fromEntries(changing)).toEqual({
+      bookmark_reasons_add: false,
+      bookmark_reasons_edit: false,
+      bookmark_reasons_retire: false,
+      bookmarks_add: false,
+      bookmarks_resolve: false,
+      bookmarks_set_reason: false,
+      bookmarks_snooze: false,
+      messages_send: false,
+      threads_create: false,
+    })
+  })
+
   it('projects every input schema as a JSON object', () => {
     const misprojected = listTools()
       .filter(({ inputSchema }) => inputSchema.type !== 'object')
