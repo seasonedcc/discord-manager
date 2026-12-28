@@ -404,9 +404,11 @@ skip-reason enum; no shared framework, no shared enums:
   the page, so a later run can resume from it. Each channel's newest run gives a state,
   and the reading rolls those states up worst-first into counts, the names of the channels
   whose newest run failed, the names of those whose newest run stored messages Discord
-  would not list the reactors of, and how many channels no run has ever visited. A channel
-  the sweep leaves alone gets no new run, so its fetched and stored counts and its unread
-  reactions stand until its next real one.
+  would not list the reactors of, and how many channels no run has ever visited. A run that
+  stopped at the page limit records a failure that says so, and its channel still reads
+  `running`: the rest of its history is already queued, and the owner has nothing to fix. A
+  channel the sweep leaves alone gets no new run, so its fetched and stored counts and its
+  unread reactions stand until its next real one.
 - `backfill_sweeps` / `backfill_sweep_completions` (with `checked_channel_count` and
   `queued_channel_count`) / `backfill_sweep_queued_channels` / `backfill_sweep_failures` —
   asking Discord for the last message in every channel, once per connection, to decide which
@@ -697,9 +699,11 @@ known to be stored**, derived at query time by `backfillCursorOf` in three steps
    message when there was none — and the furthest message a run has reached since settling.
    A channel never settled has only what its runs reached, or the beginning of its history.
 
-- **A run stopped at the page limit continues.** Its advances are what the next run resumes
-  from, so a history longer than one run may read is finished over several sweeps, however
-  many live messages arrive in between.
+- **A run stopped at the page limit continues by itself.** Its job queues the channel again,
+  behind whatever is already waiting, so one sweep finishes a history of any length and the
+  other channels get their turn in between. The next run resumes from the advances of the
+  last one, however many live messages arrived meanwhile. A daemon stopped before that run
+  loses nothing: the newest run never completed, so the next sweep queues the channel.
 - **A sweep speaks only for channels it could have queued.** A daemon killed between a sweep
   and its runs leaves the queued channels unsettled, because the sweep recorded them. A
   sweep that started no later than a thread's latest unarchiving never looked at that
@@ -711,7 +715,9 @@ known to be stored**, derived at query time by `backfillCursorOf` in three steps
 - **Walking stored messages again is safe.** An insert ignores an id the store already has,
   and its reactions and revisions stay as they were.
 - **What this cannot see.** A message Discord never delivered while the link looked healthy,
-  followed by a live one in the same channel, leaves no interruption to notice. A gap that
+  or one it delivered and the store failed to save, leaves no interruption to notice once a
+  later live message in the same channel is stored. A failed message write does not stop the
+  daemon: a message that can never be stored would stop it again on every start. A gap that
   an earlier version skipped may stay skipped too, except in a channel that never completed
   a run.
 
@@ -781,6 +787,10 @@ always gets that final run. A revived thread re-enters the sweep and its gap is 
 when a live message reached it while the sweeps were still leaving it out. A
 thread that was never archived is always a candidate. At a millisecond tie the thread is
 backfilled again, which costs one REST call and loses nothing.
+
+One case is still lost. When a thread that is already archived is revived, posted in and
+archived again, all while the bot is disconnected, it is missing from the active threads at
+the next reconnect and has already had its final run, so nothing shows that it moved.
 
 ### Mentions mean what Discord means
 
