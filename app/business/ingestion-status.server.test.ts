@@ -8,7 +8,10 @@ import {
   readGatewayActivity,
   readIngestionStatus,
 } from '~/business/ingestion-status.server'
-import { backfillStallThresholdMinutes } from '~/business/ingestion.common'
+import {
+  backfillStallThresholdMinutes,
+  pageLimitReachedMessage,
+} from '~/business/ingestion.common'
 import { newId } from '~/framework/db.server'
 import {
   createChannel,
@@ -278,6 +281,35 @@ describe('readIngestionStatus', () => {
     )
 
     expect(ingestion.backfill.failedChannelNames).toEqual(['incident-room'])
+  })
+
+  it('reads a backfill waiting to go on after a full run as running, however long its turn takes', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const startedAt = minutesAgo(backfillStallThresholdMinutes + 1)
+    const run = await startBackfillRun(channel.id, startedAt)
+
+    await db()
+      .insertInto('backfillRunFailures')
+      .values({
+        backfillRunId: run.id,
+        createdAt: startedAt,
+        errorMessage: pageLimitReachedMessage,
+        id: newId(),
+      })
+      .execute()
+
+    const { ingestion } = await fromSuccess(readIngestionStatus)(
+      {},
+      await ownerContext({ guildId: guild.id })
+    )
+
+    expect(ingestion.backfill).toMatchObject({
+      status: 'running',
+      channels: { completed: 0, failed: 0, running: 1, stalled: 0 },
+      failedChannelNames: [],
+      ...backfillStatusCopy.running,
+    })
   })
 
   it('reads a backfill that has said nothing for too long as stalled', async () => {

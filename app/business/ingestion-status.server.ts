@@ -12,6 +12,7 @@ import {
 import {
   backfillStallThresholdMinutes,
   deriveGatewayActivity,
+  pageLimitReachedMessage,
 } from '~/business/ingestion.common'
 import { db } from '~/db/db.server'
 import type { DB } from '~/db/types'
@@ -140,6 +141,24 @@ function channelBackfillStates(guildId: string) {
           .case()
           .when('newestRuns.id', 'is', null)
           .then('neverRan')
+          .when(
+            eb.exists(
+              eb
+                .selectFrom('backfillRunFailures')
+                .select('backfillRunFailures.id')
+                .whereRef(
+                  'backfillRunFailures.backfillRunId',
+                  '=',
+                  'newestRuns.id'
+                )
+                .where(
+                  'backfillRunFailures.errorMessage',
+                  '=',
+                  pageLimitReachedMessage
+                )
+            )
+          )
+          .then('running')
           .when(
             eb.exists(
               eb

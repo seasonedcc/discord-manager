@@ -57,6 +57,9 @@ const backfillStallThresholdMinutes = 15
 
 const gatewayHeartbeatIntervalMinutes = 1
 
+const pageLimitReachedMessage =
+  'Stopped at the page limit before reaching the newest messages'
+
 // A dropped shard reconnects well inside five minutes, and the daemon writes a
 // heartbeat every minute, so five minutes of silence means nothing is bringing
 // the link back on its own — or the daemon itself is gone.
@@ -100,6 +103,7 @@ export {
   deriveGatewayActivity,
   gatewayHeartbeatIntervalMinutes,
   gatewaySilenceThresholdMinutes,
+  pageLimitReachedMessage,
   skipped,
 }
 export type {

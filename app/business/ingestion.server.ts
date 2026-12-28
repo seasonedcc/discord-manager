@@ -15,6 +15,7 @@ import {
   backfillPageLimit,
   backfillPageSize,
   bookmarkReactionEmoji,
+  pageLimitReachedMessage,
   skipped,
 } from './ingestion.common'
 import {
@@ -30,9 +31,6 @@ import {
 } from './messages.common'
 
 const beforeTheFirstMessage = 0
-
-const pageLimitReachedMessage =
-  'Stopped at the page limit before reaching the newest messages'
 
 const ingestionContextSchema = ownerContextSchema.extend({
   canReadMessages: z.literal(true),
@@ -1774,10 +1772,14 @@ const backfillChannel = makeJob(
     channelId: string
     fetchChannelHistory: FetchChannelHistory
   }) => {
-    await fromSuccess(runChannelBackfill)(
+    const { outcome } = await fromSuccess(runChannelBackfill)(
       { channelId, fetchChannelHistory },
       ownerContext()
     )
+
+    if (outcome === 'stopped_at_the_page_limit') {
+      backfillChannel.enqueue({ channelId, fetchChannelHistory })
+    }
   }
 )
 

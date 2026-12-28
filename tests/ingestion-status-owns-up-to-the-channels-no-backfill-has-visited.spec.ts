@@ -41,8 +41,14 @@ type IngestionStatus = {
 }
 
 test('ingestion status owns up to the channels no backfill has visited', async () => {
-  const { archiving, backfill, clock, liveAheadOfTheSweep, shortDrop } =
-    fixtures()
+  const {
+    archiving,
+    backfill,
+    clock,
+    liveAheadOfTheSweep,
+    longHistory,
+    shortDrop,
+  } = fixtures()
   const [finalSweep] = archiving.finalSweep.runs
   const [catchUp] = liveAheadOfTheSweep.sweep.runs
   const [recovery] = shortDrop.reconnect.runs
@@ -74,7 +80,7 @@ test('ingestion status owns up to the channels no backfill has visited', async (
     completed: 3,
     failed: 0,
     reactionsUnread: 1,
-    running: 0,
+    running: 1,
     stalled: 0,
   })
   const { channels } = await session.call<ChannelList>('channels_list')
@@ -97,6 +103,7 @@ test('ingestion status owns up to the channels no backfill has visited', async (
     backfill.fetchedMessageCount +
       finalSweep.fetchedMessageCount +
       catchUp.fetchedMessageCount +
+      longHistory.firstRun.fetchedMessageCount +
       recovery.fetchedMessageCount
   )
   assert.equal(
@@ -104,6 +111,7 @@ test('ingestion status owns up to the channels no backfill has visited', async (
     backfill.storedMessageCount +
       finalSweep.storedMessageCount +
       catchUp.storedMessageCount +
+      longHistory.firstRun.storedMessageCount +
       recovery.storedMessageCount
   )
   assert.ok(ingestion.backfill.lastCheckedAt !== null)

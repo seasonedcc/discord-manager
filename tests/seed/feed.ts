@@ -427,9 +427,11 @@ function draftHistory({
 async function backfillChannel({
   channel,
   history,
+  pageLimit,
 }: {
   channel: SeededChannel
   history: BackfilledMessage[]
+  pageLimit?: number
 }) {
   const fetchChannelHistory: FetchChannelHistory = async ({
     afterDiscordMessageId,
@@ -444,7 +446,7 @@ async function backfillChannel({
 
   const run = await withADistinctInstant(
     fromSuccess(runChannelBackfill)(
-      { channelId: channel.id, fetchChannelHistory },
+      { channelId: channel.id, fetchChannelHistory, pageLimit },
       ownerContext()
     )
   )
