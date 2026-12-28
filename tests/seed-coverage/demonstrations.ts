@@ -201,7 +201,7 @@ const seedDemonstrations: Record<
 > = {
   ingestion_status: {
     demonstrates:
-      'a bot receiving from Discord right now, with every channel checked for missed messages and already backfilled',
+      'a bot receiving from Discord right now, with every channel checked for missed messages, one of them unavailable and all the others backfilled',
     prove: async (context) => {
       const { ingestion } = await fromSuccess(readIngestionStatus)({}, context)
 
@@ -220,9 +220,21 @@ const seedDemonstrations: Record<
         )
       }
 
-      if (ingestion.backfill.status !== 'completed') {
+      if (ingestion.backfill.status !== 'unavailable') {
         throw new Error(
-          `the seeded store makes the backfill read as "${ingestion.backfill.status}", so the demo promises work no daemon will ever finish against a demo store`
+          `the seeded store makes the backfill read as "${ingestion.backfill.status}", so the demo never shows a caught-up bot with one channel Discord does not let it read`
+        )
+      }
+
+      if (ingestion.backfill.channels.completed === 0) {
+        throw new Error(
+          'the seeded store finishes no backfill, so the demo shows an unavailable channel with no readable one beside it'
+        )
+      }
+
+      if (ingestion.backfill.unavailableChannelNames.length !== 1) {
+        throw new Error(
+          `the seeded store names ${ingestion.backfill.unavailableChannelNames.length} channels as unavailable, so the demo cannot show one among the readable ones`
         )
       }
 
@@ -232,7 +244,7 @@ const seedDemonstrations: Record<
         )
       }
 
-      return `gateway ${ingestion.gateway.activity}, backfill ${ingestion.backfill.status} across ${ingestion.backfill.channels.completed} channels, last checked ${ingestion.backfill.lastCheckedAt}`
+      return `gateway ${ingestion.gateway.activity}, ${ingestion.backfill.channels.completed} channels backfilled, #${ingestion.backfill.unavailableChannelNames[0]} ${ingestion.backfill.status}, last checked ${ingestion.backfill.lastCheckedAt}`
     },
   },
   channels_list: {

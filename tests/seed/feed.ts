@@ -8,8 +8,11 @@ import {
   type FetchChannelHistory,
 } from '~/business/ingestion.common'
 import {
+  listRefusedArchivedThreads,
   reconcileThreadArchivings,
+  recordChannelArchiving,
   recordChannelRemoval,
+  recordChannelRemovalIfGone,
   recordChannelSnapshot,
   recordGatewayConnection,
   recordIncomingMessage,
@@ -123,15 +126,15 @@ async function identifyAsBot(bot: SeededMember) {
 
 async function disconnectGateway() {
   const handlers = new Map<string, () => Promise<unknown>>()
-  const scriptedClient = {
-    on: (event: string, handler: () => Promise<unknown>) => {
-      handlers.set(event, handler)
-    },
-  } as unknown as Client
+  const on = (event: string, handler: () => Promise<unknown>) => {
+    handlers.set(event, handler)
+  }
+  const scriptedClient = { on, ws: { on } } as unknown as Client
 
   registerGatewayListeners(scriptedClient, {
     fetchChannelHistory: async () => [],
     fetchLastMessageIds: async () => [],
+    isChannelGone: async () => false,
   })
 
   const loseTheLink = handlers.get(Events.ShardReconnecting)
@@ -171,6 +174,37 @@ async function observeChannel({
   )
 
   return { ...observed, id: channelId }
+}
+
+async function archiveThread(thread: SeededChannel) {
+  await withADistinctInstant(
+    fromSuccess(recordChannelArchiving)(
+      { discordChannelId: thread.discordChannelId },
+      ownerContext()
+    )
+  )
+}
+
+async function lookUpRefusedThreads({ deleted }: { deleted: SeededChannel[] }) {
+  const refused = await fromSuccess(listRefusedArchivedThreads)(
+    {},
+    ownerContext()
+  )
+
+  for (const { id } of refused) {
+    await withADistinctInstant(
+      fromSuccess(recordChannelRemovalIfGone)(
+        {
+          channelId: id,
+          isChannelGone: async (discordChannelId: string) =>
+            deleted.some(
+              (channel) => channel.discordChannelId === discordChannelId
+            ),
+        },
+        ownerContext()
+      )
+    )
+  }
 }
 
 async function loseChannel(channel: SeededChannel) {
@@ -515,6 +549,7 @@ async function reconnectGateway({
 }
 
 const feed = {
+  archiveThread,
   backfillChannel,
   clearReactions,
   connectGateway,
@@ -523,6 +558,7 @@ const feed = {
   draftHistory,
   editMessage,
   identifyAsBot,
+  lookUpRefusedThreads,
   loseChannel,
   member,
   observeChannel,

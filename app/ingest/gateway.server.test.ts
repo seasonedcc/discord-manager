@@ -7,6 +7,7 @@ import {
   Collection,
   DiscordAPIError,
   Events,
+  GatewayDispatchEvents,
   HTTPError,
   type Message,
   MessageFlags,
@@ -46,6 +47,7 @@ import {
   handleReactionAdded,
   handleReactionRemoved,
   handleReactionsCleared,
+  makeChannelGoneChecker,
   makeChannelHistoryFetcher,
   makeLastMessageIdsFetcher,
   observeReactions,
@@ -65,6 +67,7 @@ function deferred() {
 const quietDiscord = {
   fetchChannelHistory: async () => [],
   fetchLastMessageIds: async () => [],
+  isChannelGone: async () => false,
 }
 
 const configuredGuildId = ownerContext().owner.guildId
@@ -288,6 +291,15 @@ describe('handleChannelSnapshot', () => {
   })
 })
 
+function removalsOf(channel: ObservedChannel) {
+  return db()
+    .selectFrom('channelRemovals')
+    .innerJoin('channels', 'channels.id', 'channelRemovals.channelId')
+    .select('channelRemovals.id')
+    .where('channels.discordChannelId', '=', channel.discordChannelId)
+    .execute()
+}
+
 describe('handleChannelRemoval', () => {
   it('records that a channel is gone from the server', async () => {
     await configuredGuild()
@@ -296,14 +308,7 @@ describe('handleChannelRemoval', () => {
     await ingest(observedMessage(channel))
     await handleChannelRemoval(channel)
 
-    const removals = await db()
-      .selectFrom('channelRemovals')
-      .innerJoin('channels', 'channels.id', 'channelRemovals.channelId')
-      .selectAll('channelRemovals')
-      .where('channels.discordChannelId', '=', channel.discordChannelId)
-      .execute()
-
-    expect(removals).toHaveLength(1)
+    expect(await removalsOf(channel)).toHaveLength(1)
   })
 })
 
@@ -1092,6 +1097,10 @@ function fakeGatewayClient<Fired>({
   fetchActiveThreads: () => Promise<{ threads: Collection<string, unknown> }>
   handlers: Map<string, GatewayHandler<Fired>[]>
 }) {
+  const on = (event: string, handler: GatewayHandler<Fired>) => {
+    handlers.set(event, [...(handlers.get(event) ?? []), handler])
+  }
+
   return {
     channels: { cache: new Collection() },
     guilds: {
@@ -1099,10 +1108,9 @@ function fakeGatewayClient<Fired>({
         [configuredGuildId, { channels: { fetchActiveThreads } }],
       ]),
     },
-    on: (event: string, handler: GatewayHandler<Fired>) => {
-      handlers.set(event, [...(handlers.get(event) ?? []), handler])
-    },
+    on,
     user: botDiscordUserId ? { id: botDiscordUserId } : undefined,
+    ws: { on },
   } as unknown as Client
 }
 
@@ -1411,6 +1419,7 @@ describe('registerGatewayListeners', () => {
         fetchChannelHistory: async ({ discordChannelId }) =>
           discordChannelId === channel.discordChannelId ? [missed] : [],
         fetchLastMessageIds,
+        isChannelGone: async () => false,
       }
     )
 
@@ -2026,6 +2035,169 @@ describe('registerGatewayListeners', () => {
     })
 
     expect(await revisionsOf(delivered.id)).toHaveLength(1)
+  })
+
+  it('records one removal for a deleted thread, whether or not the bot still remembers it', async () => {
+    await configuredGuild()
+    const handlers = new Map<string, GatewayHandler[]>()
+    const client = fakeGatewayClient({
+      fetchActiveThreads: async () => ({ threads: new Collection() }),
+      handlers,
+    })
+    const forgotten = observedChannel({ isThread: true })
+    const remembered = observedChannel({ isThread: true })
+    const elsewhere = observedChannel({ isThread: true })
+    const deletionOf = (
+      thread: ObservedChannel,
+      discordGuildId = configuredGuildId
+    ) => ({
+      guild_id: discordGuildId,
+      id: thread.discordChannelId,
+      parent_id: randomUUID(),
+      type: ChannelType.PublicThread,
+    })
+
+    registerGatewayListeners(client, quietDiscord)
+
+    for (const thread of [forgotten, remembered, elsewhere]) {
+      await handleChannelSnapshot(thread)
+    }
+
+    await fire(
+      handlers,
+      GatewayDispatchEvents.ThreadDelete,
+      deletionOf(forgotten),
+      0
+    )
+    await fire(
+      handlers,
+      GatewayDispatchEvents.ThreadDelete,
+      deletionOf(remembered),
+      0
+    )
+    await fire(handlers, Events.ThreadDelete, {
+      guildId: configuredGuildId,
+      id: remembered.discordChannelId,
+      isThread: () => true,
+      name: remembered.name,
+    })
+    await fire(
+      handlers,
+      GatewayDispatchEvents.ThreadDelete,
+      deletionOf(elsewhere, '100000000000000009'),
+      0
+    )
+
+    expect(await removalsOf(forgotten)).toHaveLength(1)
+    expect(await removalsOf(remembered)).toHaveLength(1)
+    expect(await removalsOf(elsewhere)).toHaveLength(0)
+  })
+})
+
+describe('makeChannelGoneChecker', () => {
+  const threadId = '200000000000000006'
+  const thread = {
+    guild_id: configuredGuildId,
+    id: threadId,
+    name: 'incident-review',
+    parent_id: '200000000000000001',
+    type: ChannelType.PublicThread,
+  }
+
+  function answeredWith(code: number, message: string, status: number) {
+    return new DiscordAPIError(
+      { code, message },
+      code,
+      status,
+      'GET',
+      `https://discord.com/api/v10${Routes.channel(threadId)}`,
+      {}
+    )
+  }
+
+  async function clientHearing(answer: () => unknown) {
+    const client = new Client({ intents: [] })
+    const get = vi
+      .spyOn(client.rest, 'get')
+      .mockImplementation(async (route) => {
+        if (route === Routes.guild(configuredGuildId)) {
+          return { id: configuredGuildId, name: 'The configured server' }
+        }
+        if (route === Routes.channel(threadId)) return answer()
+
+        throw new Error(`Nothing answers ${route}`)
+      })
+
+    await client.guilds.fetch(configuredGuildId)
+    get.mockClear()
+
+    return { client, get }
+  }
+
+  it('takes Unknown Channel for a channel that is gone', async () => {
+    const { client } = await clientHearing(() => {
+      throw answeredWith(10003, 'Unknown Channel', 404)
+    })
+
+    expect(await makeChannelGoneChecker(client)(threadId)).toBe(true)
+  })
+
+  it.each([
+    { error: answeredWith(50001, 'Missing Access', 403) },
+    { error: answeredWith(50013, 'Missing Permissions', 403) },
+    { error: answeredWith(0, '404: Not Found', 404) },
+    { error: answeredWith(10004, 'Unknown Guild', 404) },
+    { error: answeredWith(0, '401: Unauthorized', 401) },
+    {
+      error: new HTTPError(
+        500,
+        'Internal Server Error',
+        'GET',
+        `https://discord.com/api/v10${Routes.channel(threadId)}`,
+        {}
+      ),
+    },
+    { error: new Error('This operation was aborted') },
+  ])('never takes $error for a channel that is gone', async ({ error }) => {
+    const { client } = await clientHearing(() => {
+      throw error
+    })
+
+    await expect(makeChannelGoneChecker(client)(threadId)).rejects.toBe(error)
+  })
+
+  it('takes a channel Discord hands over for one that exists, whether or not discord.js can read it', async () => {
+    const known = await clientHearing(() => thread)
+    const ofAServerTheBotLeft = await clientHearing(() => ({
+      ...thread,
+      guild_id: '100000000000000009',
+    }))
+
+    expect(await makeChannelGoneChecker(known.client)(threadId)).toBe(false)
+    expect(
+      await ofAServerTheBotLeft.client.channels
+        .fetch(threadId)
+        .catch(() => null)
+    ).toBeNull()
+    expect(
+      await makeChannelGoneChecker(ofAServerTheBotLeft.client)(threadId)
+    ).toBe(false)
+  })
+
+  it('asks Discord again about a channel it still remembers', async () => {
+    let isDeleted = false
+    const { client, get } = await clientHearing(() => {
+      if (isDeleted) throw answeredWith(10003, 'Unknown Channel', 404)
+
+      return thread
+    })
+
+    await client.channels.fetch(threadId)
+    isDeleted = true
+
+    expect(client.channels.cache.has(threadId)).toBe(true)
+    expect(await makeChannelGoneChecker(client)(threadId)).toBe(true)
+    expect(get).toHaveBeenCalledTimes(2)
   })
 })
 

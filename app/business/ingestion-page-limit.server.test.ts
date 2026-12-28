@@ -9,6 +9,7 @@ import { afterEach, beforeEach, db, describe, expect, it } from '~/test/prelude'
 import { atADistinctInstant } from '~/test/store-clock'
 import {
   type BackfilledMessage,
+  ChannelHistoryRefusedError,
   type FetchChannelHistory,
   pageLimitReachedMessage,
 } from './ingestion.common'
@@ -17,9 +18,11 @@ import {
   backfillIngestedChannels,
   recordGatewayConnection,
   recordIncomingMessage,
+  runChannelBackfill,
 } from './ingestion.server'
 
 const messagesPerRun = 6
+const isChannelGone = async () => false
 
 vi.mock('./ingestion.common', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./ingestion.common')>()),
@@ -130,6 +133,7 @@ describe('backfillChannel', () => {
         return []
       },
       fetchLastMessageIds: async () => [],
+      isChannelGone,
     })
     await passTheWholeQueue(8)
 
@@ -148,6 +152,57 @@ describe('backfillChannel', () => {
     ])
   })
 
+  it('never makes a long history wait for more than one lookup of a refused thread', async () => {
+    const guild = await configuredGuild()
+    const refused: string[] = []
+
+    for (let count = 0; count < 2; count += 1) {
+      const thread = await atADistinctInstant(() =>
+        createChannel({ archived: true, guildId: guild.id, isThread: 1 })
+      )
+
+      await atADistinctInstant(() =>
+        fromSuccess(runChannelBackfill)(
+          {
+            channelId: thread.id,
+            fetchChannelHistory: async () => {
+              throw new ChannelHistoryRefusedError('Refused by Discord')
+            },
+          },
+          ownerContext()
+        )
+      )
+      refused.push(thread.discordChannelId)
+    }
+
+    const long = await createChannel({ guildId: guild.id })
+    const history = consecutiveMessages(messagesPerRun + 1)
+    const turns: string[] = []
+
+    backfillIngestedChannels.enqueue({
+      fetchChannelHistory: async ({ discordChannelId, ...page }) => {
+        if (discordChannelId !== long.discordChannelId) return []
+        if (turns.at(-1) !== discordChannelId) turns.push(discordChannelId)
+
+        return pageAfter(history, page)
+      },
+      fetchLastMessageIds: async () => [],
+      isChannelGone: async (discordChannelId) => {
+        turns.push(discordChannelId)
+
+        return true
+      },
+    })
+    await passTheWholeQueue(8)
+
+    expect(turns).toEqual([
+      long.discordChannelId,
+      refused[0],
+      long.discordChannelId,
+      refused[1],
+    ])
+  })
+
   it('asks for another run when it stops at the page limit', async () => {
     const guild = await configuredGuild()
     const channel = await createChannel({ guildId: guild.id })
@@ -158,10 +213,14 @@ describe('backfillChannel', () => {
       .spyOn(backfillChannel, 'enqueue')
       .mockImplementation(() => {})
 
-    await backfillChannel.run({ channelId: channel.id, fetchChannelHistory })
+    await backfillChannel.run({
+      channelId: channel.id,
+      fetchChannelHistory,
+      isChannelGone,
+    })
 
     expect(enqueue.mock.calls).toEqual([
-      [{ channelId: channel.id, fetchChannelHistory }],
+      [{ channelId: channel.id, fetchChannelHistory, isChannelGone }],
     ])
   })
 
@@ -190,7 +249,11 @@ describe('backfillChannel', () => {
       .spyOn(backfillChannel, 'enqueue')
       .mockImplementation(() => {})
 
-    await backfillChannel.run({ channelId: thread.id, fetchChannelHistory })
+    await backfillChannel.run({
+      channelId: thread.id,
+      fetchChannelHistory,
+      isChannelGone,
+    })
     nextRun.mockRestore()
 
     expect(await readBackfillStatus()).toBe('running')
@@ -198,6 +261,7 @@ describe('backfillChannel', () => {
     backfillIngestedChannels.enqueue({
       fetchChannelHistory,
       fetchLastMessageIds: async () => [],
+      isChannelGone,
     })
     await passTheWholeQueue(4)
 
@@ -215,6 +279,7 @@ describe('backfillChannel', () => {
     await backfillChannel.run({
       channelId: channel.id,
       fetchChannelHistory: async (page) => pageAfter(history, page),
+      isChannelGone,
     })
 
     expect(enqueue).not.toHaveBeenCalled()
@@ -245,6 +310,7 @@ describe('backfillChannel', () => {
 
         return messages
       },
+      isChannelGone,
     })
     runner.start()
     await newestMessageReached
