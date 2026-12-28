@@ -1683,6 +1683,50 @@ describe('registerGatewayListeners', () => {
     }
   )
 
+  it('records the next drop after the clock was corrected during the last one and then passed its row', async () => {
+    const clock = await handHeldClock()
+    const daemon = await daemonOnAScriptedLink()
+
+    await daemon.comeOnline()
+    clock.tick(10)
+    await daemon.loseTheLink()
+    clock.stepBack(5)
+    await daemon.resume()
+    clock.tick(20)
+    await daemon.loseTheLink()
+    clock.tick()
+    await daemon.loseTheLink()
+
+    const drops = await daemon.disconnections()
+    const { ingestion } = await fromSuccess(readIngestionStatus)(
+      {},
+      ownerContext()
+    )
+
+    expect(drops).toHaveLength(2)
+    expect(ingestion.gateway.lastDisconnectedAt).toBe(drops[1].createdAt)
+
+    await clock.giveBack()
+  })
+
+  it('records every attempt until one is later than the connection it follows', async () => {
+    const clock = await handHeldClock()
+    const daemon = await daemonOnAScriptedLink()
+
+    await daemon.comeOnline()
+    await daemon.loseTheLink()
+    await daemon.loseTheLink()
+    expect(await daemon.disconnections()).toHaveLength(2)
+
+    clock.tick()
+    await daemon.loseTheLink()
+    clock.tick()
+    await daemon.loseTheLink()
+    expect(await daemon.disconnections()).toHaveLength(3)
+
+    await clock.giveBack()
+  })
+
   it('records a drop that comes before the connection it ends is stored', async () => {
     const clock = await handHeldClock()
     const daemon = await daemonOnAScriptedLink()

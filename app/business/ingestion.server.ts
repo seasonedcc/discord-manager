@@ -673,17 +673,25 @@ const recordGatewayConnection = applySchema(
 })
 
 function disconnectionsSinceTheNewestConnection() {
-  const newestConnection = db()
-    .selectFrom('gatewayConnections')
-    .select(({ fn }) => fn.max('gatewayConnections.createdAt').as('at'))
+  const newestConnection = (column: 'createdAt' | 'id') =>
+    db()
+      .selectFrom('gatewayConnections')
+      .select(({ fn, val }) =>
+        fn
+          .coalesce(fn.max(`gatewayConnections.${column}`), val(''))
+          .as('newest')
+      )
 
   return db()
     .selectFrom('gatewayDisconnections')
     .select('gatewayDisconnections.id')
-    .where('gatewayDisconnections.createdAt', '>', ({ fn, val }) =>
-      fn.coalesce(newestConnection, val(''))
+    .where(
+      'gatewayDisconnections.createdAt',
+      '>',
+      newestConnection('createdAt')
     )
     .where('gatewayDisconnections.createdAt', '<=', nowInstant)
+    .where('gatewayDisconnections.id', '>', newestConnection('id'))
 }
 
 const recordGatewayDisconnection = applySchema(
