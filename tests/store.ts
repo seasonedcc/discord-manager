@@ -1,7 +1,8 @@
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, rmSync } from 'node:fs'
 import * as path from 'node:path'
-import { repositoryRoot } from './mcp-client'
+import Database from 'better-sqlite3'
+import { repositoryRoot, serverEnvironment } from './mcp-client'
 
 function buildFreshStore(databasePath: string) {
   if (!path.basename(databasePath).includes('e2e')) {
@@ -31,4 +32,12 @@ function buildFreshStore(databasePath: string) {
   }
 }
 
-export { buildFreshStore }
+function keepEveryoneElseFromWriting() {
+  const store = new Database(serverEnvironment.DATABASE_PATH)
+
+  store.exec('begin immediate')
+
+  return () => store.close()
+}
+
+export { buildFreshStore, keepEveryoneElseFromWriting }

@@ -29,6 +29,8 @@ The server is single-owner whichever way it is served: no consent screen, no sco
 - **stdio** has no network listener and no token — the owner's own client spawns the process on the owner's own machine.
 - **HTTP** is for an owner who hosts the bot away from their assistant. Every `/mcp` request carries `Authorization: Bearer <MCP_HTTP_TOKEN>`, checked before the method is judged or the body is read. That is transport **authentication**: it proves the client is the owner's and decides nothing about what a call may do. It is stateless — a fresh server and transport per POST, JSON answers, no session, no stream — so a restart costs a connected client nothing.
 
+Stopping the HTTP server loses nothing: calls under way finish and their answers arrive whole. Two choices hold that up, and a test goes red without either — `package.json` launches it with `node --import tsx`, because the `tsx` CLI kills a process too busy to react to a signal, and `stop()` closes only the listener, because `http.Server`'s own `close` cuts off an answer still being downloaded.
+
 Both transports build their server through `makeMcpServer()`. A tool, a hint or a handler goes there or in the registry, never in one transport, so the two can never offer different tools.
 
 `/health` is the one thing HTTP answers without a token, so it says only yes or no. It must look for the store file before it touches `db()`, which creates a missing one — and an empty file at `DATABASE_PATH` makes `pnpm run db:import` refuse to restore a backup there.

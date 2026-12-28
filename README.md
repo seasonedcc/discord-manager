@@ -134,7 +134,7 @@ claude mcp add --transport http discord-manager http://127.0.0.1:4141/mcp --head
 
 Use your proxy's `https://` address or the private one instead if that is how you reach the host, and keep `/mcp` at the end. The command covers the project you run it in; add `--scope user` to have the tools everywhere. Any other MCP client that speaks Streamable HTTP takes the same address and the same header.
 
-Restarting `mcp:http` is safe at any moment. It keeps no session, so a connected assistant simply carries on with its next call, and a stop lets the calls already under way finish first — a send reaches Discord and gets recorded, and an `activity_since` wait can hold the stop for up to 55 seconds. Do restart it after restoring a backup: a running server keeps the old file open.
+Restarting `mcp:http` is safe at any moment. It keeps no session, so a connected assistant simply carries on with its next call, and a stop lets the calls already under way finish and their answers arrive whole — a send reaches Discord and gets recorded, and an `activity_since` wait can hold the stop for up to 55 seconds, so allow it that long before anything kills it. Do restart it after restoring a backup: a running server keeps the old file open.
 
 ### Check that it is receiving
 

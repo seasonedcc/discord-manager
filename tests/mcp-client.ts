@@ -850,6 +850,16 @@ async function startHttpServer(environment: Record<string, string> = {}) {
         'The HTTP server still accepts connections'
       )
     },
+    async stopsAnswering() {
+      await waitUntil(
+        () =>
+          fetch(origin, { signal: AbortSignal.timeout(250) }).then(
+            () => false,
+            () => true
+          ),
+        'The HTTP server still answers'
+      )
+    },
   }
 }
 

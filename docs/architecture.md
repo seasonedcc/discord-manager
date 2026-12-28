@@ -118,7 +118,8 @@ tests/
   *.spec.ts             behavior-sentence specs driving the real MCP server
   spec.ts               the one-test-per-file registrar
   run-e2e.ts            fresh store, seed, run every spec, then the coverage gate
-  store.ts              a freshly migrated store, for the run and for a spec needing its own
+  store.ts              a freshly migrated store, for the run and for a spec needing its own,
+                        and a hold on the write lock for a spec that needs a busy one
   mcp-client.ts         stdio and HTTP client harness + the local Discord double
   discord-ids.ts        run-unique Discord snowflakes for seeds and specs
   coverage/gate.ts      every registered MCP tool must be exercised by the suite
@@ -616,6 +617,12 @@ asking again. The listener is closed through `net.Server`'s own `close`, because
 being downloaded counts as idle there. The process then ends once its work runs out rather
 than by an explicit exit, so a send whose client already hung up still reaches its recorded
 outcome.
+
+`mcp:http` runs as `node --import tsx`, unlike the other commands, because the `tsx` CLI stands
+between the signal and the process and kills one that has not reacted within a few dozen
+milliseconds. SQLite calls are synchronous, so a slow query or a wait for the write lock keeps
+the process from reacting for longer than that, and a send Discord had already accepted would
+die with no recorded outcome.
 
 ## Ingestion design
 
