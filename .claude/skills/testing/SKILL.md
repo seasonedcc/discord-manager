@@ -110,10 +110,11 @@ The schema is append-only and the tests follow the same doctrine.
 
 ### Parallel safety
 
-Many test files run concurrently against one shared database. Three patterns flake under that:
+Many test files run concurrently against one shared database. Four patterns flake under that:
 
 - Never assert on an unscoped aggregate — a `count(*)` without a filter tying it to rows this test created — over a table other files also write. Scope every count to the entity under test.
 - Needles for search and substring tests need real entropy: use `crypto.randomUUID()`, not a few hex characters that eventually collide with another fixture.
+- Never assert on the order of rows the test may have created in the same millisecond: a query ordered by `createdAt` falls through to its tie-break, which can be a random id. Give each row its own instant with `atADistinctInstant` from `app/test/store-clock.ts`.
 - Shared lazily-initialized infrastructure is bootstrapped once in global setup, never on first use per file — concurrent first uses race the initialization.
 
 A hand-built context carries real ids from its own fixtures — the guild id of the guild the test created, never a placeholder string. Queries compare context ids against real columns, so a placeholder that passes today fails the moment the function under test gains another scoped join. Placeholder text is only safe in fields no query reads.
@@ -149,6 +150,12 @@ This is scoped to timer behavior. A test that waits on real work — a database 
 ### Boundary derivations
 
 Every derivation with a window boundary — a silence window, a catch-up cutoff, a digest window — gets a test asserting behavior on both exact sides of the boundary: one instant just inside, one just outside. A bucketed assertion (within ±N minutes) cannot catch an off-by-one on the boundary itself, which is where these derivations break.
+
+### Interleaved events
+
+When behavior depends on how independent events interleave — drops, restarts, retries, archiving, live messages — extend `app/ingest/gateway-simulation.server.test.ts` instead of relying only on sequences you chose: the one that loses a message is usually the one nobody thought of. It drives the real handlers and jobs through seeded random events against a simulated Discord, and a failure prints its seed and its events. `SIMULATED_SEQUENCES=500 pnpm run test:unit gateway-simulation` runs more seeds.
+
+The simulation must not assume that Discord or the daemon does the convenient thing: that a thread update announces every revival, that a stopped job gets another run, that live messages wait for the connection to be recorded, that Discord answers. Draw each of those at random, and excuse only the gaps `docs/architecture.md` accepts. A new draw reshuffles every seed, so repeat the mutation proofs after changing one.
 
 ## End-to-end specs
 
