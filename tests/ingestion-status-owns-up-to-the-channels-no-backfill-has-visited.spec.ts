@@ -55,7 +55,7 @@ test('ingestion status owns up to the channels no backfill has visited', async (
   const [lastPart] = cutShort.finished.runs
   const [catchUp] = liveAheadOfTheSweep.sweep.runs
   const [recovery] = shortDrop.reconnect.runs
-  const [comeback] = refusedThread.revived.runs
+  const [comeback] = refusedThread.archivedAgain.runs
   const session = await openMcpSession()
 
   const { ingestion } = await session.call<IngestionStatus>('ingestion_status')

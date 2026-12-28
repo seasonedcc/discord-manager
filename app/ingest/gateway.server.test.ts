@@ -1297,6 +1297,60 @@ describe('registerGatewayListeners', () => {
     }
   )
 
+  it.each([
+    { arrival: 'before', order: ['update', 'message'] },
+    { arrival: 'after', order: ['message', 'update'] },
+  ])(
+    'records one revival when the thread update arrives $arrival the live message',
+    async ({ order }) => {
+      await configuredGuild()
+
+      for (const waitsBetweenEvents of [true, false]) {
+        const handlers = new Map<string, GatewayHandler<unknown>[]>()
+        const client = fakeGatewayClient({
+          fetchActiveThreads: async () => ({ threads: new Collection() }),
+          handlers,
+        })
+        const live = deliveredMessage()
+        const thread = {
+          ...live.channel,
+          archived: false,
+          isThread: () => true,
+        }
+        const arrivals: Record<string, () => Promise<unknown>> = {
+          message: () =>
+            fire(handlers, Events.MessageCreate, { ...live, channel: thread }),
+          update: () => fire(handlers, Events.ThreadUpdate, thread, thread),
+        }
+
+        registerGatewayListeners(client, quietDiscord)
+
+        await handleChannelSnapshot(
+          observedChannel({
+            archived: true,
+            discordChannelId: thread.id,
+            isThread: true,
+          })
+        )
+
+        const arriving = []
+
+        for (const event of order) {
+          const arrival = arrivals[event]()
+
+          if (waitsBetweenEvents) await arrival
+          arriving.push(arrival)
+        }
+
+        await Promise.all(arriving)
+
+        expect(await storedMessage(live.id)).toBeDefined()
+        expect(await channelArchivingsOf(thread.id)).toHaveLength(1)
+        expect(await channelUnarchivingsOf(thread.id)).toHaveLength(1)
+      }
+    }
+  )
+
   it('treats a fresh identify like a resume, so the gaps still close', async () => {
     await configuredGuild()
     const handlers = new Map<string, GatewayHandler[]>()

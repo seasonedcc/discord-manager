@@ -1,5 +1,5 @@
 import { InputError, applySchema, fromSuccess } from 'composable-functions'
-import type { Expression, ExpressionBuilder, Transaction } from 'kysely'
+import type { Expression, ExpressionBuilder, Kysely, Transaction } from 'kysely'
 import { sql } from 'kysely'
 import { z } from 'zod'
 import { ownerContext, ownerContextSchema } from '~/business/auth.server'
@@ -616,6 +616,24 @@ async function currentlyArchived(channelId: string) {
   return state?.archived === 1
 }
 
+async function recordUnarchivingIfArchived(
+  database: Kysely<DB>,
+  channelId: string
+) {
+  return await database
+    .insertInto('channelUnarchivings')
+    .columns(['channelId', 'id'])
+    .expression((eb) =>
+      eb
+        .selectFrom('channels')
+        .select(['channels.id', eb.val(newId()).as('unarchivingId')])
+        .where('channels.id', '=', channelId)
+        .where(latestArchivedStateOf, '=', 1)
+    )
+    .returning('id')
+    .executeTakeFirst()
+}
+
 const recordGatewayConnection = applySchema(
   recordGatewayConnectionSchema,
   ingestionContextSchema
@@ -690,6 +708,8 @@ const recordIncomingMessage = applySchema(
       const guild = await findOrCreateGuild(trx, context.owner.guildId)
       const channel = await findOrCreateChannel(trx, guild.id, input.channel)
       const member = await findOrCreateMember(trx, input.author)
+
+      await recordUnarchivingIfArchived(trx, channel.id)
 
       return await insertMessageWithFirstRevision(trx, {
         attachments: input.attachments,
@@ -823,14 +843,9 @@ const recordChannelUnarchiving = applySchema(
 
   if (!channel) return skipped('channel_not_ingested')
 
-  if (!(await currentlyArchived(channel.id))) {
+  if (!(await recordUnarchivingIfArchived(db(), channel.id))) {
     return skipped('channel_is_not_archived')
   }
-
-  await db()
-    .insertInto('channelUnarchivings')
-    .values({ channelId: channel.id, id: newId() })
-    .execute()
 
   return { channelId: channel.id, outcome: 'recorded' as const }
 })

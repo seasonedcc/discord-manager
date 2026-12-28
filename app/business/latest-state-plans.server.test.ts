@@ -7,6 +7,7 @@ import {
   reconcileThreadArchivings,
   recordChannelArchiving,
   recordChannelSnapshot,
+  recordIncomingMessage,
   runBackfillSweep,
   runChannelBackfill,
 } from '~/business/ingestion.server'
@@ -74,6 +75,13 @@ const unindexedForeignKeyChildren = [
   'backfill_sweep_completions',
   'backfill_sweep_failures',
   'backfill_sweep_queued_channels',
+]
+
+const unindexedForeignKeyChildrenOfMessages = [
+  'backfill_run_unread_reactions',
+  'message_fetch_requests',
+  'message_send_request_reply_targets',
+  'thread_creation_request_anchors',
 ]
 
 const latestChannelDetailsStep =
@@ -219,6 +227,40 @@ describe('createThread', () => {
           latestChannelDetailsStep,
           'SEARCH latest_channel_details USING INDEX sqlite_autoindex_channel_detail_revisions_1 (id=?)',
         ],
+      }
+    )
+  })
+})
+
+describe('recordIncomingMessage', () => {
+  it('looks up whether the thread a live message reached was archived', async () => {
+    const { discordChannelId } = await db()
+      .selectFrom('channels')
+      .select('discordChannelId')
+      .where('id', '=', busyGuild.channelIds[2])
+      .executeTakeFirstOrThrow()
+
+    await expectEveryPlan(
+      () =>
+        fromSuccess(recordIncomingMessage)(
+          {
+            author: {
+              discordUserId: crypto.randomUUID(),
+              displayName: 'Priya',
+              username: 'priya',
+            },
+            channel: { discordChannelId, isThread: false, name: 'general' },
+            content: 'the deploy is out',
+            discordCreatedAt: '2026-07-30T10:00:00.000Z',
+            discordMessageId: crypto.randomUUID(),
+            mentionedDiscordUserIds: [],
+          },
+          busyGuild.context
+        ),
+      {
+        latestStateTables,
+        scanning: unindexedForeignKeyChildrenOfMessages,
+        reaches: latestArchivedStateSteps,
       }
     )
   })

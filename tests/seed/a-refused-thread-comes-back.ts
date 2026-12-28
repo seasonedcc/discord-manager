@@ -34,20 +34,17 @@ async function aRefusedThreadComesBack({
     content: 'They signed. The contract is in the shared folder.',
     discordCreatedAt: clock.at(24),
   })
-  const saidOnTheWayBack = feed.draftHistory({
-    author: priya,
-    content: 'Reopening this for the renewal.',
-    discordCreatedAt: clock.at(25),
-  })
-  const lastMessageIds = [
-    {
-      discordChannelId: releaseThread.discordChannelId,
-      lastDiscordMessageId: null,
-    },
-  ]
-  const archivedAndRefused = {
+  const vendorThreadArchived = {
     activeThreadDiscordChannelIds: [releaseThread.discordChannelId],
-    lastMessageIds,
+    lastMessageIds: [
+      {
+        discordChannelId: releaseThread.discordChannelId,
+        lastDiscordMessageId: null,
+      },
+    ],
+  }
+  const archivedAndRefused = {
+    ...vendorThreadArchived,
     walkingTheHistoryOf: [
       {
         channel: vendorThread,
@@ -59,31 +56,29 @@ async function aRefusedThreadComesBack({
 
   const refused = await feed.reconnectGateway(archivedAndRefused)
   const leftAlone = await feed.reconnectGateway(archivedAndRefused)
-  const revived = await feed.reconnectGateway({
-    activeThreadDiscordChannelIds: [
-      releaseThread.discordChannelId,
-      vendorThread.discordChannelId,
-    ],
-    lastMessageIds: [
-      ...lastMessageIds,
-      {
-        discordChannelId: vendorThread.discordChannelId,
-        lastDiscordMessageId: saidOnTheWayBack.discordMessageId,
-      },
-    ],
+
+  const saidOnTheWayBack = await feed.postMessage({
+    author: priya,
+    channel: vendorThread,
+    content: 'Reopening this for the renewal.',
+    discordCreatedAt: clock.at(25),
+  })
+
+  await feed.disconnectGateway()
+
+  const archivedAgain = await feed.reconnectGateway({
+    ...vendorThreadArchived,
     walkingTheHistoryOf: [
-      {
-        channel: vendorThread,
-        history: [saidWhileTheBotCouldNotRead, saidOnTheWayBack],
-      },
+      { channel: vendorThread, history: [saidWhileTheBotCouldNotRead] },
     ],
   })
 
   return {
+    archivedAgain,
     leftAlone,
-    missed: [saidWhileTheBotCouldNotRead, saidOnTheWayBack],
     refused,
-    revived,
+    saidOnTheWayBack,
+    saidWhileTheBotCouldNotRead,
     vendorThread,
   }
 }
