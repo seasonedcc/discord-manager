@@ -7,7 +7,9 @@ import {
   Collection,
   DiscordAPIError,
   Events,
+  GatewayCloseCodes,
   GatewayDispatchEvents,
+  GatewayIntentBits,
   HTTPError,
   type Message,
   MessageFlags,
@@ -3418,6 +3420,118 @@ describe('makeLastMessageIdsFetcher', () => {
   })
 })
 
+function clientOnAScriptedLink() {
+  let link: { emit: (event: string, payload: object) => unknown } | undefined
+  const client = new Client({
+    intents: [GatewayIntentBits.Guilds],
+    ws: {
+      buildStrategy: (manager) => {
+        link = manager as unknown as typeof link
+
+        return {
+          connect: () => {},
+          destroy: () => {},
+          fetchStatus: () => {
+            throw new Error('The scripted link keeps no status of its own')
+          },
+          send: () => {},
+          spawn: () => {},
+        }
+      },
+    },
+  })
+
+  vi.spyOn(client.rest, 'get').mockResolvedValue({
+    session_start_limit: {
+      max_concurrency: 1,
+      remaining: 1,
+      reset_after: 0,
+      total: 1,
+    },
+    shards: 1,
+    url: 'wss://gateway.invalid',
+  })
+
+  const happen = (event: string, payload: object = {}) => {
+    if (!link) throw new Error('The client has not started to log in')
+
+    link.emit(event, { ...payload, shardId: 0 })
+  }
+  const dispatch = (type: GatewayDispatchEvents, payload: object) =>
+    happen('dispatch', { data: { d: payload, op: 0, s: 1, t: type } })
+  const unavailableServer = { id: configuredGuildId, unavailable: true }
+  const logIn = () => client.login('a-token-discord-never-sees')
+  const greet = () => happen('hello')
+  const identify = () => {
+    const ready = {
+      application: { flags: 0, id: botDiscordUserId },
+      guilds: [unavailableServer],
+      user: { discriminator: '0', id: botDiscordUserId, username: 'bot' },
+    }
+
+    happen('ready', { data: ready })
+    dispatch(GatewayDispatchEvents.Ready, ready)
+  }
+  const receiveTheServer = () =>
+    dispatch(GatewayDispatchEvents.GuildCreate, {
+      id: configuredGuildId,
+      name: 'The configured server',
+      unavailable: false,
+    })
+
+  return {
+    client,
+    closeTheLink: (code: number) => happen('closed', { code }),
+    comeOnline: async () => {
+      await logIn()
+      greet()
+      identify()
+      receiveTheServer()
+    },
+    greet,
+    identify,
+    logIn,
+    loseTheServer: () =>
+      dispatch(GatewayDispatchEvents.GuildDelete, unavailableServer),
+    receiveTheServer,
+    resume: () => happen('resumed'),
+  }
+}
+
+function heartbeatOf(client: Client) {
+  type Beat = () => ReturnType<typeof handleGatewayHeartbeat> | undefined
+  let beat: Beat = () => {
+    throw new Error('The heartbeat started no timer')
+  }
+  const startTimer = vi.spyOn(globalThis, 'setInterval').mockImplementation(((
+    tick: Beat
+  ) => {
+    beat = tick
+
+    return 0 as unknown as NodeJS.Timeout
+  }) as unknown as typeof setInterval)
+
+  startGatewayHeartbeat(client)
+  startTimer.mockRestore()
+
+  return async () => {
+    const recorded = await beat()
+
+    if (!recorded) return 'silent'
+    if (!recorded.success) {
+      throw new Error('expected the heartbeat to be recorded')
+    }
+
+    await db()
+      .selectFrom('gatewayHeartbeats')
+      .select('id')
+      .where('id', '=', recorded.data.gatewayHeartbeatId)
+      .executeTakeFirstOrThrow()
+
+    return 'recorded'
+  }
+}
+
 describe('startGatewayHeartbeat', () => {
   it('records the daemon liveness while a backfill occupies the work queue', async () => {
     const started = deferred()
@@ -3454,7 +3568,7 @@ describe('startGatewayHeartbeat', () => {
       .spyOn(globalThis, 'setInterval')
       .mockReturnValue(0 as unknown as NodeJS.Timeout)
 
-    startGatewayHeartbeat(() => true)()
+    startGatewayHeartbeat(new Client({ intents: [] }))()
 
     expect(startTimer).toHaveBeenCalledWith(
       expect.any(Function),
@@ -3467,40 +3581,64 @@ describe('startGatewayHeartbeat', () => {
     startTimer.mockRestore()
   })
 
-  it('stays silent while the link to Discord is down, and records once it is up', async () => {
-    type Beat = () => ReturnType<typeof handleGatewayHeartbeat> | undefined
-    let beat: Beat = () => undefined
-    const startTimer = vi.spyOn(globalThis, 'setInterval').mockImplementation(((
-      tick: Beat
-    ) => {
-      beat = tick
+  it('stays silent until the first login has brought the server in', async () => {
+    const { client, greet, identify, logIn, receiveTheServer } =
+      clientOnAScriptedLink()
+    const beat = heartbeatOf(client)
 
-      return 0 as unknown as NodeJS.Timeout
-    }) as unknown as typeof setInterval)
+    expect(await beat()).toBe('silent')
 
-    startGatewayHeartbeat(() => false)
-
-    const skipped = await beat()
-
-    startGatewayHeartbeat(() => true)
-
-    const recorded = await beat()
-
-    startTimer.mockRestore()
-
-    expect(skipped).toBeUndefined()
-
-    if (!recorded?.success) {
-      throw new Error('expected the heartbeat to be recorded')
+    for (const step of [logIn, greet, identify]) {
+      await step()
+      expect(await beat()).toBe('silent')
     }
 
-    expect(
-      await db()
-        .selectFrom('gatewayHeartbeats')
-        .selectAll()
-        .where('id', '=', recorded.data.gatewayHeartbeatId)
-        .execute()
-    ).toHaveLength(1)
+    receiveTheServer()
+    expect(await beat()).toBe('recorded')
+  })
+
+  it('stays silent through every attempt to reconnect, and records again once the link is back', async () => {
+    const { client, closeTheLink, comeOnline, greet, resume } =
+      clientOnAScriptedLink()
+    const beat = heartbeatOf(client)
+    const reconnecting = vi.fn()
+
+    client.on(Events.ShardReconnecting, reconnecting)
+    await comeOnline()
+    expect(await beat()).toBe('recorded')
+
+    for (const attempt of [1, 2, 3]) {
+      closeTheLink(1006)
+      expect(reconnecting).toHaveBeenCalledTimes(attempt)
+      expect(await beat()).toBe('silent')
+    }
+
+    greet()
+    expect(await beat()).toBe('silent')
+
+    resume()
+    expect(await beat()).toBe('recorded')
+  })
+
+  it('stays silent once Discord turns the bot away for good', async () => {
+    const { client, closeTheLink, comeOnline } = clientOnAScriptedLink()
+    const beat = heartbeatOf(client)
+
+    await comeOnline()
+    closeTheLink(GatewayCloseCodes.AuthenticationFailed)
+
+    expect(await beat()).toBe('silent')
+  })
+
+  it('keeps recording while a Discord outage hides the server from a link that is up', async () => {
+    const { client, comeOnline, loseTheServer } = clientOnAScriptedLink()
+    const beat = heartbeatOf(client)
+
+    await comeOnline()
+    loseTheServer()
+
+    expect(client.guilds.cache.get(configuredGuildId)?.available).toBe(false)
+    expect(await beat()).toBe('recorded')
   })
 })
 

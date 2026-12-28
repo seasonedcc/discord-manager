@@ -427,13 +427,18 @@ skip-reason enum; no shared framework, no shared enums:
 - `gateway_connections` / `gateway_heartbeats` / `gateway_disconnections` — activity
   derivation reads `receiving | quiet | never` from the newest sign of life against a
   named silence-threshold constant, so a daemon that died without disconnecting goes
-  quiet instead of reading live forever. A heartbeat is written only while the client is
-  ready, so it proves the *link* is up and not merely that the process is: a daemon whose
-  shard disconnected for good stops beating and goes quiet on the same threshold, exactly
-  as one that was killed does. The same ready path also appends `gateway_identifications`,
-  which bot user the shard authenticated as — not a telemetry family at all, since there is
-  no request and no outcome, just a fact about the deployment that `mentions_list` and
-  `activity_since` read.
+  quiet instead of reading live forever. A sign of life is a connection or a heartbeat. A
+  heartbeat is written only while the shard itself reads `Ready`, so it proves the *link* is
+  up and not merely that the process is: a daemon that cannot get back to Discord stops
+  beating and goes quiet on the same threshold, exactly as one that was killed does,
+  whether it keeps trying or Discord closed its shard for good. A disconnection is never a
+  sign of life. discord.js reports a reconnect for every attempt that fails, up to two a
+  second, and each one is recorded, so counting them would read a long outage as
+  `receiving`. It also makes `lastDisconnectedAt` the newest failed attempt and not the
+  moment the link was lost, which came at most one heartbeat after `lastAliveAt`. The same
+  ready path also appends `gateway_identifications`, which bot user the shard authenticated
+  as — not a telemetry family at all, since there is no request and no outcome, just a fact
+  about the deployment that `mentions_list` and `activity_since` read.
 - `message_fetch_requests` / `message_fetch_retrievals` / `message_fetch_failures` (with a
   `kind` of `gone`, `rejected` or `unreachable`) / `message_fetch_skips` (with a `reason`
   of `message_deleted`) — `messages_fetch` reading one message live. The family carries no
@@ -1301,9 +1306,13 @@ that starts the runner.
 Because that queue is serial, only work that can afford to wait behind a REST-heavy
 backfill belongs on it. The liveness heartbeat does not: it is `startGatewayHeartbeat` in
 the daemon wiring, a plain interval over a local insert, so ingestion health keeps reading
-`receiving` while a long sweep runs. The interval takes the liveness predicate the daemon
-gives it (`client.isReady()`) and skips the insert when the link is down — a skipped beat
-is silence, and silence is exactly what the quiet derivation reads.
+`receiving` while a long sweep runs. The interval reads the state of the client's one shard
+and skips the insert unless it is `Ready` — a skipped beat is silence, and silence is
+exactly what the quiet derivation reads. `client.isReady()` cannot stand in for it: it turns
+true with the first login and stays true while the shard reconnects, and even after Discord
+closed it for good. Whether the server itself is available is not asked. While a Discord
+outage hides the server the link is still up, and it is the link the bot will hear the
+server come back on.
 
 ## Testing
 

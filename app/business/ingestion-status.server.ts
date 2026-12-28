@@ -57,11 +57,7 @@ async function readGatewaySignals() {
 
   const observedAt = new Date().toISOString()
   const lastAliveAt = newestOf([lastConnectedAt, lastHeartbeatAt])
-  const activity = deriveGatewayActivity({
-    lastAliveAt,
-    lastDisconnectedAt,
-    observedAt,
-  })
+  const activity = deriveGatewayActivity({ lastAliveAt, observedAt })
 
   return {
     observedAt,

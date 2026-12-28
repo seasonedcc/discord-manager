@@ -144,7 +144,7 @@ curl -i http://127.0.0.1:4141/health
 
 `/health` takes no token and says nothing but yes or no, so a monitor can poll it. It answers `200` while the store opens and the bot is receiving from Discord, and `503` otherwise. A `503` means one of these:
 
-- `pnpm run ingest` stopped, or lost Discord, more than five minutes ago. Those are the same five minutes `ingestion_status` allows, so an ordinary reconnect never trips it.
+- The bot was last seen on Discord more than five minutes ago: `pnpm run ingest` stopped, or it cannot get back to Discord however often it tries. Those are the same five minutes `ingestion_status` allows, so an ordinary reconnect never trips it.
 - The bot has never connected. Check `DISCORD_BOT_TOKEN` and `DISCORD_GUILD_ID`.
 - There is no store at `DATABASE_PATH`, or it cannot be opened. `pnpm run db:migrate` creates it.
 

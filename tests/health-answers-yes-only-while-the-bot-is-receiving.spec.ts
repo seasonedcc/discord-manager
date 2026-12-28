@@ -5,7 +5,7 @@ import * as path from 'node:path'
 import { serverEnvironment, startHttpServer } from './mcp-client'
 import { feed } from './seed/feed'
 import { test } from './spec'
-import { buildFreshStore } from './store'
+import { buildFreshStore, buildStoreOfABotStillRetrying } from './store'
 
 const storesFolder = path.dirname(serverEnvironment.DATABASE_PATH)
 
@@ -18,16 +18,24 @@ async function readHealth(databasePath: string) {
 
 test('health answers yes only while the bot is receiving', async () => {
   const neverConnectedStore = path.join(storesFolder, 'e2e-never-connected.db')
+  const longOutageStore = path.join(storesFolder, 'e2e-long-outage-health.db')
   const missingStore = path.join(storesFolder, `e2e-missing-${randomUUID()}.db`)
 
   await feed.connectGateway()
   buildFreshStore(neverConnectedStore)
+  buildStoreOfABotStillRetrying(longOutageStore, {
+    minutesSinceItWasOnDiscord: 6,
+  })
 
   assert.deepEqual(await readHealth(serverEnvironment.DATABASE_PATH), {
     body: { status: 'ok' },
     status: 200,
   })
   assert.deepEqual(await readHealth(neverConnectedStore), {
+    body: { status: 'unavailable' },
+    status: 503,
+  })
+  assert.deepEqual(await readHealth(longOutageStore), {
     body: { status: 'unavailable' },
     status: 503,
   })

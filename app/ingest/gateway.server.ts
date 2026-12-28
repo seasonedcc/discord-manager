@@ -398,9 +398,13 @@ async function handleGatewayHeartbeat() {
   return await recordGatewayHeartbeat({}, ownerContext())
 }
 
-function startGatewayHeartbeat(gatewayLinkIsUp: () => boolean) {
+function gatewayLinkIsUp(client: Client) {
+  return client.ws.shards.first()?.status === Status.Ready
+}
+
+function startGatewayHeartbeat(client: Client) {
   const timer = setInterval(
-    () => (gatewayLinkIsUp() ? handleGatewayHeartbeat() : undefined),
+    () => (gatewayLinkIsUp(client) ? handleGatewayHeartbeat() : undefined),
     gatewayHeartbeatIntervalMinutes * 60_000
   )
 

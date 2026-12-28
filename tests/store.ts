@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, rmSync } from 'node:fs'
 import * as path from 'node:path'
 import Database from 'better-sqlite3'
+import { newId } from '~/framework/db.server'
 import { repositoryRoot, serverEnvironment } from './mcp-client'
 
 function buildFreshStore(databasePath: string) {
@@ -40,4 +41,28 @@ function keepEveryoneElseFromWriting() {
   return () => store.close()
 }
 
-export { buildFreshStore, keepEveryoneElseFromWriting }
+function buildStoreOfABotStillRetrying(
+  databasePath: string,
+  { minutesSinceItWasOnDiscord }: { minutesSinceItWasOnDiscord: number }
+) {
+  buildFreshStore(databasePath)
+
+  const store = new Database(databasePath)
+
+  store
+    .prepare(
+      `insert into gateway_heartbeats (id, created_at)
+      values (?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?))`
+    )
+    .run(newId(), `-${minutesSinceItWasOnDiscord} minutes`)
+  store
+    .prepare('insert into gateway_disconnections (id) values (?)')
+    .run(newId())
+  store.close()
+}
+
+export {
+  buildFreshStore,
+  buildStoreOfABotStillRetrying,
+  keepEveryoneElseFromWriting,
+}
