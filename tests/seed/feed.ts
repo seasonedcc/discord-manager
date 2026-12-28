@@ -121,9 +121,9 @@ async function identifyAsBot(bot: SeededMember) {
 }
 
 async function disconnectGateway() {
-  const handlers = new Map<string, () => Promise<Result<unknown>>>()
+  const handlers = new Map<string, () => Promise<unknown>>()
   const scriptedClient = {
-    on: (event: string, handler: () => Promise<Result<unknown>>) => {
+    on: (event: string, handler: () => Promise<unknown>) => {
       handlers.set(event, handler)
     },
   } as unknown as Client
@@ -141,11 +141,7 @@ async function disconnectGateway() {
     )
   }
 
-  const dropped = await withADistinctInstant(loseTheLink())
-
-  if (!dropped.success) {
-    throw new Error('The fake gateway feed could not record the dropped link')
-  }
+  await withADistinctInstant(loseTheLink())
 }
 
 async function observeChannel({
@@ -467,6 +463,7 @@ type Sweep = {
   walkingTheHistoryOf?: {
     channel: SeededChannel
     history: BackfilledMessage[]
+    pageLimit?: number
   }[]
 }
 
@@ -482,10 +479,10 @@ async function sweepChannels({
   )
   const walked = []
 
-  for (const { channel, history } of walkingTheHistoryOf) {
+  for (const { channel, history, pageLimit } of walkingTheHistoryOf) {
     if (!sweptChannelIds.includes(channel.id)) continue
 
-    walked.push(await backfillChannel({ channel, history }))
+    walked.push(await backfillChannel({ channel, history, pageLimit }))
   }
 
   return {

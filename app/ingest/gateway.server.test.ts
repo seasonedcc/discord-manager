@@ -737,7 +737,9 @@ describe('handleGatewayConnected', () => {
     expect(daemon.exit.mock.calls).toEqual([[1]])
     expect(daemon.report.mock.calls).toEqual([
       [
-        expect.stringContaining('the ingest daemon is stopping'),
+        expect.stringMatching(
+          /^The bot connected to Discord, .*the ingest daemon is stopping/
+        ),
         expect.objectContaining({ message: 'database or disk is full' }),
       ],
     ])
@@ -1181,13 +1183,13 @@ describe('registerGatewayListeners', () => {
 
     const [drop] = await fire(handlers, Events.ShardReconnecting, 0)
 
-    if (!drop?.success) throw new Error('expected the drop to be recorded')
+    if (!drop) throw new Error('expected the drop to be recorded')
 
     expect(
       await db()
         .selectFrom('gatewayDisconnections')
         .selectAll()
-        .where('id', '=', drop.data.gatewayDisconnectionId)
+        .where('id', '=', drop.gatewayDisconnectionId)
         .execute()
     ).toHaveLength(1)
   })
@@ -1208,13 +1210,13 @@ describe('registerGatewayListeners', () => {
       0
     )
 
-    if (!drop?.success) throw new Error('expected the drop to be recorded')
+    if (!drop) throw new Error('expected the drop to be recorded')
 
     expect(
       await db()
         .selectFrom('gatewayDisconnections')
         .selectAll()
-        .where('id', '=', drop.data.gatewayDisconnectionId)
+        .where('id', '=', drop.gatewayDisconnectionId)
         .execute()
     ).toHaveLength(1)
   })
@@ -1253,9 +1255,14 @@ describe('registerGatewayListeners', () => {
     enqueue.mockRestore()
   })
 
-  it.each([Events.ShardReady, Events.ShardResume])(
-    'stops the daemon on %s before a message arriving with it is stored, when the store refuses the connection',
-    async (event) => {
+  it.each([
+    { event: Events.ShardReady, table: 'gateway_connections' },
+    { event: Events.ShardResume, table: 'gateway_connections' },
+    { event: Events.ShardReconnecting, table: 'gateway_disconnections' },
+    { event: Events.ShardDisconnect, table: 'gateway_disconnections' },
+  ])(
+    'stops the daemon on $event before a message arriving with it is stored, when the store refuses to record it',
+    async ({ event, table }) => {
       await configuredGuild()
       const handlers = new Map<string, GatewayHandler<unknown>[]>()
       const client = fakeGatewayClient({
@@ -1271,13 +1278,13 @@ describe('registerGatewayListeners', () => {
 
       registerGatewayListeners(client, quietDiscord)
 
-      await whileTheStoreRefuses('gateway_connections', async () => {
-        const [connecting] = await Promise.allSettled([
+      await whileTheStoreRefuses(table, async () => {
+        const [recording] = await Promise.allSettled([
           fire(handlers, event, 0),
           fire(handlers, Events.MessageCreate, live),
         ])
 
-        expect(connecting.status).toBe('rejected')
+        expect(recording.status).toBe('rejected')
       })
 
       expect(storedWhenItStopped).toEqual([false])
@@ -2430,16 +2437,34 @@ describe('startGatewayHeartbeat', () => {
 
 describe('handleGatewayDisconnected', () => {
   it('records that the bot lost its link to Discord', async () => {
-    const result = await handleGatewayDisconnected()
-
-    if (!result.success) throw new Error('expected the drop to be recorded')
+    const { gatewayDisconnectionId } = await handleGatewayDisconnected()
 
     const disconnections = await db()
       .selectFrom('gatewayDisconnections')
       .selectAll()
-      .where('id', '=', result.data.gatewayDisconnectionId)
+      .where('id', '=', gatewayDisconnectionId)
       .execute()
 
     expect(disconnections).toHaveLength(1)
+  })
+
+  it('stops the daemon when the store refuses the drop', async () => {
+    const daemon = stoppableDaemon()
+
+    await whileTheStoreRefuses('gateway_disconnections', async () => {
+      await expect(handleGatewayDisconnected()).rejects.toThrow(daemonStopped)
+    })
+
+    expect(daemon.exit.mock.calls).toEqual([[1]])
+    expect(daemon.report.mock.calls).toEqual([
+      [
+        expect.stringMatching(
+          /^The bot lost its connection to Discord, .*the ingest daemon is stopping/
+        ),
+        expect.objectContaining({ message: 'database or disk is full' }),
+      ],
+    ])
+
+    daemon.restore()
   })
 })

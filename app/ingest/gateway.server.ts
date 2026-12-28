@@ -1,3 +1,4 @@
+import type { Result } from 'composable-functions'
 import type {
   Client,
   Emoji,
@@ -292,18 +293,21 @@ async function handleReactionsCleared(clearing: ObservedReactionClearing) {
   return { bookmark, reactions }
 }
 
-async function recordConnectionOrStopTheDaemon() {
-  const connection = await recordGatewayConnection({}, ownerContext())
+async function recordedOrStopTheDaemon<Recorded>(
+  whatHappened: string,
+  recording: Promise<Result<Recorded>>
+) {
+  const result = await recording
 
-  if (!connection.success) {
+  if (!result.success) {
     console.error(
-      'The bot connected to Discord, but the store could not record it, so the ingest daemon is stopping. Check that the disk has room and that the store file can be written, then start it again with pnpm run ingest: the next start records the connection and brings back what was missed.',
-      ...connection.errors
+      `${whatHappened}, but the store could not record it, so the ingest daemon is stopping. Check that the disk has room and that the store file can be written, then start it again with pnpm run ingest: the next start records its own connection and brings back what was missed.`,
+      ...result.errors
     )
     process.exit(1)
   }
 
-  return connection.data
+  return result.data
 }
 
 async function handleGatewayConnected({
@@ -319,7 +323,10 @@ async function handleGatewayConnected({
   fetchLastMessageIds: FetchLastMessageIds
   observeChannels: () => ObservedChannel[]
 }) {
-  const connection = await recordConnectionOrStopTheDaemon()
+  const connection = await recordedOrStopTheDaemon(
+    'The bot connected to Discord',
+    recordGatewayConnection({}, ownerContext())
+  )
 
   await handleGatewayIdentified(botDiscordUserId)
 
@@ -349,7 +356,10 @@ async function handleGatewayIdentified(botDiscordUserId: string | undefined) {
 }
 
 async function handleGatewayDisconnected() {
-  return await recordGatewayDisconnection({}, ownerContext())
+  return await recordedOrStopTheDaemon(
+    'The bot lost its connection to Discord',
+    recordGatewayDisconnection({}, ownerContext())
+  )
 }
 
 async function handleGatewayHeartbeat() {
