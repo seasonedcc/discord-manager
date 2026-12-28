@@ -44,6 +44,7 @@ type IngestionSkipReason =
   | 'channel_is_not_archived'
   | 'channel_is_not_known_to_be_gone'
   | 'channel_not_ingested'
+  | 'drop_is_already_recorded'
   | 'emoji_is_not_the_bookmark_reaction'
   | 'message_not_ingested'
   | 'owner_is_not_reacting_with_the_bookmark_emoji'

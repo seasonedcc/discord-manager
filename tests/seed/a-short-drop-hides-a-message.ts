@@ -27,7 +27,7 @@ async function aShortDropHidesAMessage({
   })
   await feed.backfillChannel({ channel: support, history: [] })
 
-  await feed.disconnectGateway()
+  await feed.disconnectGateway({ failedAttempts: 3 })
 
   const saidDuringTheDrop = feed.draftHistory({
     author: omar,
@@ -46,11 +46,11 @@ async function aShortDropHidesAMessage({
   }
   const reconnect = await feed.reconnectGateway(reconnection)
 
-  await feed.disconnectGateway()
+  const { lostBefore } = await feed.disconnectGateway({ failedAttempts: 3 })
 
   const quietReconnect = await feed.reconnectGateway(reconnection)
 
-  return { quietReconnect, reconnect, saidDuringTheDrop, support }
+  return { lostBefore, quietReconnect, reconnect, saidDuringTheDrop, support }
 }
 
 export { aShortDropHidesAMessage }

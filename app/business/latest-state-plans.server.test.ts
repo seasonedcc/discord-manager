@@ -8,6 +8,7 @@ import {
   reconcileThreadArchivings,
   recordChannelArchiving,
   recordChannelSnapshot,
+  recordGatewayDisconnection,
   recordIncomingMessage,
   runBackfillSweep,
   runChannelBackfill,
@@ -424,6 +425,22 @@ describe('recordChannelArchiving', () => {
         latestStateTables,
         scanning: ['guilds'],
         reaches: latestArchivedStateSteps,
+      }
+    )
+  })
+})
+
+describe('recordGatewayDisconnection', () => {
+  it('looks up the newest connection and the drops since instead of reading every one', async () => {
+    await expectEveryPlan(
+      () => fromSuccess(recordGatewayDisconnection)({}, busyGuild.context),
+      {
+        latestStateTables,
+        scanning: [],
+        reaches: [
+          'SEARCH gateway_connections USING COVERING INDEX gateway_connections_created_at_index',
+          'SEARCH gateway_disconnections USING INDEX gateway_disconnections_created_at_index (created_at>? AND created_at<?)',
+        ],
       }
     )
   })

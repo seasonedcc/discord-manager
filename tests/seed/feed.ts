@@ -39,7 +39,7 @@ import {
   registerGatewayListeners,
 } from '~/ingest/gateway.server'
 import { nextDiscordId } from '../discord-ids'
-import { waitForTheStoreClockToTick } from './clock'
+import { readTheStoreInstant, waitForTheStoreClockToTick } from './clock'
 
 type SeededMember = {
   discordUserId: string
@@ -142,13 +142,7 @@ async function identifyAsBot(bot: SeededMember) {
 
 type GatewayListener = (...happening: unknown[]) => Promise<unknown>
 
-async function dispatchFromTheGateway(
-  event: string,
-  {
-    happening = [],
-    knownChannels = [],
-  }: { happening?: unknown[]; knownChannels?: ScriptedChannel[] } = {}
-) {
+function listenToTheGateway(knownChannels: ScriptedChannel[] = []) {
   const listeners = new Map<string, GatewayListener>()
   const on = (event: string, listener: GatewayListener) => {
     listeners.set(event, listener)
@@ -170,23 +164,37 @@ async function dispatchFromTheGateway(
     isChannelGone: async () => false,
   })
 
-  const listen = listeners.get(event)
+  return async (event: string, ...happening: unknown[]) => {
+    const listen = listeners.get(event)
 
-  if (!listen) {
-    throw new Error(
-      `The gateway listeners ignore ${event}, so the fake feed cannot make it happen`
-    )
+    if (!listen) {
+      throw new Error(
+        `The gateway listeners ignore ${event}, so the fake feed cannot make it happen`
+      )
+    }
+
+    await withADistinctInstant(listen(...happening))
   }
-
-  await withADistinctInstant(listen(...happening))
 }
 
-async function disconnectGateway() {
-  await dispatchFromTheGateway(Events.ShardReconnecting)
+async function disconnectGateway({
+  failedAttempts = 0,
+}: { failedAttempts?: number } = {}) {
+  const dispatch = listenToTheGateway()
+
+  await dispatch(Events.ShardReconnecting)
+
+  const lostBefore = await readTheStoreInstant()
+
+  for (let attempt = 0; attempt < failedAttempts; attempt += 1) {
+    await dispatch(Events.ShardReconnecting)
+  }
+
+  return { lostBefore }
 }
 
 async function comeBackOnlineKnowing(knownChannels: ScriptedChannel[]) {
-  await dispatchFromTheGateway(Events.ShardReady, { knownChannels })
+  await listenToTheGateway(knownChannels)(Events.ShardReady)
 }
 
 function scriptChannel({
@@ -212,7 +220,7 @@ function scriptChannel({
 }
 
 async function createInDiscord(channel: ScriptedChannel) {
-  await dispatchFromTheGateway(Events.ChannelCreate, { happening: [channel] })
+  await listenToTheGateway()(Events.ChannelCreate, channel)
 }
 
 async function observeChannel({

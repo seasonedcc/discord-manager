@@ -4,6 +4,7 @@ import type { Result } from 'composable-functions'
 import {
   type Client,
   Collection,
+  Events,
   PermissionsBitField,
   Status,
 } from 'discord.js'
@@ -25,10 +26,9 @@ import { afterEach, db, describe, expect, it } from '~/test/prelude'
 import { waitForTheStoreClockToTick } from '~/test/store-clock'
 import {
   handleChannelSnapshot,
-  handleGatewayConnected,
-  handleGatewayDisconnected,
   handleIncomingMessage,
   makeChannelHistoryFetcher,
+  registerGatewayListeners,
 } from './gateway.server'
 
 const eventsPerSequence = 70
@@ -160,6 +160,24 @@ function observe(channel: SimulatedChannel) {
   }
 }
 
+function asDiscordHandsIt({
+  discordChannelId,
+  isArchived,
+  isThread,
+  name,
+}: SimulatedChannel) {
+  return {
+    archived: isThread ? isArchived : undefined,
+    guildId: ownerContext().owner.guildId,
+    id: discordChannelId,
+    isDMBased: () => false,
+    isTextBased: () => true,
+    isThread: () => isThread,
+    name,
+    parent: null,
+  }
+}
+
 async function recorded(handling: Promise<Result<unknown> | undefined>) {
   const result = await handling
 
@@ -260,8 +278,13 @@ function simulateDiscord(events: string[], isConnected: () => boolean) {
 
   return {
     channels,
-    fetchActiveThreadDiscordChannelIds: async () =>
-      threads.filter(isActive).map(({ discordChannelId }) => discordChannelId),
+    fetchActiveThreads: async () => ({
+      threads: new Collection(
+        threads
+          .filter(isActive)
+          .map((thread) => [thread.discordChannelId, thread])
+      ),
+    }),
     fetchChannelHistory,
     fetchLastMessageIds,
     goDownAfter: (answers: number) => {
@@ -276,9 +299,41 @@ function simulateDiscord(events: string[], isConnected: () => boolean) {
         channel.isKnownToBeRefused = channel.isRefusedByAnEmptyAnswer
       }
     },
-    observeChannels: () => channels.filter(isActive).map(observe),
-    observeChannelsWithoutMessages: () => [],
     threads,
+  }
+}
+
+function startADaemon(discord: ReturnType<typeof simulateDiscord>) {
+  const listeners = new Map<string, () => Promise<unknown>>()
+  const on = (event: string, listener: () => Promise<unknown>) =>
+    listeners.set(event, listener)
+
+  registerGatewayListeners(
+    {
+      channels: {
+        get cache() {
+          return discord.channels.filter(isActive).map(asDiscordHandsIt)
+        },
+      },
+      guilds: {
+        cache: {
+          get: () => ({
+            channels: { fetchActiveThreads: discord.fetchActiveThreads },
+          }),
+        },
+      },
+      on,
+      ws: { on },
+    } as unknown as Client,
+    discord
+  )
+
+  return async (event: string) => {
+    const listen = listeners.get(event)
+
+    if (!listen) throw new Error(`the daemon does not listen for ${event}`)
+
+    await listen()
   }
 }
 
@@ -291,6 +346,7 @@ async function simulate(seed: number) {
   const events: string[] = []
   const discord = simulateDiscord(events, () => isConnected)
   const forgetsUnfinishedRuns = chance(0.5)
+  let hear = startADaemon(discord)
   let isUnreliable = true
   let isRunning = false
   let isConnected = false
@@ -378,13 +434,13 @@ async function simulate(seed: number) {
 
     if (isUnreliable && isRunning && chance(0.3)) {
       await post(oneOf(discord.channels), 1)
+
+      if (chance(0.3)) return await disconnect()
     }
 
     isRunning = true
 
-    await happen('the bot connects', async () => {
-      await handleGatewayConnected(discord)
-    })
+    await happen('the bot connects', () => hear(Events.ShardReady))
   }
 
   async function disconnect() {
@@ -392,9 +448,15 @@ async function simulate(seed: number) {
 
     isConnected = false
 
-    await happen('the bot disconnects', async () => {
-      await handleGatewayDisconnected()
-    })
+    await happen('the bot disconnects', () => hear(Events.ShardReconnecting))
+  }
+
+  async function failToReconnect() {
+    if (isConnected) return
+
+    await happen('an attempt to reconnect fails', () =>
+      hear(Events.ShardReconnecting)
+    )
   }
 
   async function kill() {
@@ -403,6 +465,7 @@ async function simulate(seed: number) {
     isRunning = false
     isConnected = false
     queue = []
+    hear = startADaemon(discord)
 
     await happen('the daemon is killed')
   }
@@ -458,6 +521,7 @@ async function simulate(seed: number) {
     { happen: () => changeAccess(oneOf(discord.channels)), weight: 1 },
     { happen: connect, weight: 3 },
     { happen: disconnect, weight: 2 },
+    { happen: failToReconnect, weight: 3 },
     { happen: kill, weight: 1 },
     { happen: runNextJob, weight: 2 },
     { happen: runEveryJob, weight: 6 },
@@ -513,7 +577,7 @@ async function simulate(seed: number) {
   }
 }
 
-describe('handleGatewayConnected', () => {
+describe('registerGatewayListeners', () => {
   it.each(seeds)(
     'leaves no message missing after the random events of seed %i',
     async (seed) => {
