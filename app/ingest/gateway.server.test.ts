@@ -17,6 +17,8 @@ import {
   PermissionFlagsBits,
   ReactionType,
   Routes,
+  Status,
+  type WebSocketShard,
 } from 'discord.js'
 import { sql } from 'kysely'
 import { ownerContext } from '~/business/auth.server'
@@ -30,6 +32,7 @@ import {
   gatewaySilenceThresholdMinutes,
 } from '~/business/ingestion.common'
 import {
+  backfillChannel,
   backfillIngestedChannels,
   runChannelBackfill,
 } from '~/business/ingestion.server'
@@ -38,6 +41,7 @@ import { newId } from '~/framework/db.server'
 import { makeJob, makeSchedulerRunner } from '~/framework/scheduler.server'
 import { createChannel, createMessage } from '~/test/fixtures'
 import { afterEach, db, describe, expect, it, vi } from '~/test/prelude'
+import { waitForTheStoreClockToTick } from '~/test/store-clock'
 import {
   type ObservedChannel,
   type ObservedMessage,
@@ -1262,7 +1266,10 @@ async function serverHolding(
     })
 
   const guild = await client.guilds.fetch(guildId)
+  const link = { status: Status.Ready }
 
+  client.ws.shards.set(0, link as WebSocketShard)
+  Object.assign(guild, { available: true, shardId: 0 })
   Object.assign(client, { user: await client.users.fetch(botDiscordUserId) })
   if (knowsTheBot) await guild.members.fetch(botDiscordUserId)
   await guild.channels.fetch()
@@ -1278,6 +1285,8 @@ async function serverHolding(
       await client.channels.fetch(channel.id, { force: true })
     },
     get,
+    guild,
+    link,
   }
 }
 
@@ -3082,6 +3091,192 @@ describe('makeChannelHistoryFetcher', () => {
       )
     ).toMatchObject({ fetchedMessageCount: 1, outcome: 'completed' })
     expect(await storedMessageIdsOf(channel.id)).toEqual(messageIds)
+  })
+
+  const emptyAnswerWithoutCurrentPermissions =
+    'Discord answered with no messages while the bot could not hear about permission changes'
+
+  function whenDiscordAnswersForMessages(
+    { get }: Pick<Awaited<ReturnType<typeof serverHolding>>, 'get'>,
+    discordChannelId: string,
+    happen: () => Promise<void> | void
+  ) {
+    const answer = get.getMockImplementation()
+
+    get.mockImplementation(async (route, options) => {
+      const answered = await answer?.(route, options)
+
+      if (route === Routes.channelMessages(discordChannelId)) await happen()
+
+      return answered
+    })
+  }
+
+  it.each([
+    { available: true, link: 'Connecting' as const },
+    { available: true, link: 'Disconnected' as const },
+    { available: true, link: 'Identifying' as const },
+    { available: true, link: 'Resuming' as const },
+    { available: true, link: 'WaitingForGuilds' as const },
+    { available: false, link: 'Ready' as const },
+  ])(
+    'takes no empty answer for the end of a history while the shard is $link and the server available is $available',
+    async ({ available, link: state }) => {
+      const [emptyId, busyId, messageId] = nextSnowflakes(3)
+      const { client, guild, link } = await serverHolding([
+        { id: emptyId, type: ChannelType.GuildText },
+        { id: busyId, messageIds: [messageId], type: ChannelType.GuildText },
+      ])
+
+      link.status = Status[state]
+      guild.available = available
+
+      const thrown = await readHistoryThrough(client, emptyId)
+
+      expect(thrown).toMatchObject({
+        message: expect.stringContaining(emptyAnswerWithoutCurrentPermissions),
+      })
+      expect(thrown).not.toBeInstanceOf(ChannelHistoryRefusedError)
+      expect(await readHistoryThrough(client, busyId)).toEqual([
+        expect.objectContaining({ discordMessageId: messageId }),
+      ])
+
+      link.status = Status.Ready
+      guild.available = true
+
+      expect(await readHistoryThrough(client, emptyId)).toEqual([])
+    }
+  )
+
+  it('judges the link when the empty answer arrives, not when it was asked for', async () => {
+    const [channelId] = nextSnowflakes(1)
+    const discord = await serverHolding([
+      { id: channelId, type: ChannelType.GuildText },
+    ])
+
+    whenDiscordAnswersForMessages(discord, channelId, () => {
+      discord.link.status = Status.Connecting
+    })
+
+    expect(await readHistoryThrough(discord.client, channelId)).toMatchObject({
+      message: expect.stringContaining(emptyAnswerWithoutCurrentPermissions),
+    })
+  })
+
+  it('refuses an empty answer when the permission turns out to be gone by the time it arrives', async () => {
+    const [channelId, messageId] = nextSnowflakes(2)
+    const held = {
+      denied: 0n,
+      id: channelId,
+      messageIds: [messageId],
+      type: ChannelType.GuildText,
+    }
+    const discord = await serverHolding([held])
+
+    held.denied = readMessageHistory
+    discord.link.status = Status.Resuming
+    whenDiscordAnswersForMessages(discord, channelId, async () => {
+      await discord.deny(held, readMessageHistory)
+      discord.link.status = Status.Ready
+    })
+
+    expect(await readHistoryThrough(discord.client, channelId)).toBeInstanceOf(
+      ChannelHistoryRefusedError
+    )
+  })
+
+  it('brings back a history whose permission was taken away while the link was down', async () => {
+    const guild = await configuredGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const messageIds = nextSnowflakes(backfillPageSize + 2)
+    const live = messageIds[messageIds.length - 1]
+    const held = {
+      denied: 0n,
+      id: channel.discordChannelId,
+      messageIds,
+      type: ChannelType.GuildText,
+    }
+    const { announce, client, deny, link } = await serverHolding([held])
+    const transports = {
+      fetchChannelHistory: makeChannelHistoryFetcher(client),
+      fetchLastMessageIds: makeLastMessageIdsFetcher(client),
+      isChannelGone: makeChannelGoneChecker(client),
+    }
+    const backfill = (pageLimit?: number) =>
+      runChannelBackfill(
+        {
+          channelId: channel.id,
+          fetchChannelHistory: transports.fetchChannelHistory,
+          pageLimit,
+        },
+        ownerContext()
+      )
+    const enqueueBackfill = vi
+      .spyOn(backfillChannel, 'enqueue')
+      .mockImplementation(() => {})
+
+    vi.spyOn(backfillIngestedChannels, 'enqueue').mockImplementation(() => {})
+    registerGatewayListeners(client, transports)
+
+    expect(await backfill(1)).toMatchObject({
+      data: { outcome: 'stopped_at_the_page_limit' },
+    })
+
+    await ingest({
+      ...observedMessage(
+        observedChannel({ discordChannelId: channel.discordChannelId })
+      ),
+      discordMessageId: live,
+    })
+    await waitForTheStoreClockToTick()
+
+    link.status = Status.Connecting
+    await announce(Events.ShardReconnecting, 0)
+    held.denied = readMessageHistory
+
+    expect(await backfill()).toMatchObject({
+      errors: [
+        {
+          message: expect.stringContaining(
+            emptyAnswerWithoutCurrentPermissions
+          ),
+        },
+      ],
+      success: false,
+    })
+
+    await deny(held, readMessageHistory)
+    link.status = Status.Ready
+    await announce(Events.ShardResume, 0)
+    await backfillIngestedChannels.run(transports)
+
+    expect(enqueueBackfill).toHaveBeenCalledWith(
+      expect.objectContaining({ channelId: channel.id })
+    )
+    expect(await backfill()).toMatchObject({ data: { outcome: 'refused' } })
+
+    await deny(held, 0n)
+
+    expect(await backfill()).toMatchObject({ data: { outcome: 'completed' } })
+    expect(await storedMessageIdsOf(channel.id)).toEqual(messageIds)
+  })
+
+  it('completes a channel nobody ever posted in while the link is up', async () => {
+    const guild = await configuredGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const { client } = await serverHolding([
+      { id: channel.discordChannelId, type: ChannelType.GuildText },
+    ])
+
+    expect(
+      await fromSuccess(runChannelBackfill)(
+        {
+          channelId: channel.id,
+          fetchChannelHistory: makeChannelHistoryFetcher(client),
+        },
+        ownerContext()
+      )
+    ).toMatchObject({ fetchedMessageCount: 0, outcome: 'completed' })
   })
 })
 

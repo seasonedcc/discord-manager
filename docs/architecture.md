@@ -852,13 +852,30 @@ rule it would be retried on every reconnect forever.
 - **A missing permission is a refusal too, before anything is asked.** Without Read Message
   History, Discord answers with an empty list instead of an error. That would complete the
   run and settle the channel, and the next live message would move the cursor past history
-  nobody read. So `mayNotReadHistory` checks the bot's own permissions before every page. A
-  voice channel also requires Connect, and Discord does not document what it answers without
-  it, so the check covers both. discord.js keeps the bot's roles and the channel's
-  overwrites current from gateway events that need no extra intent, and a thread takes its
-  parent's permissions. When it cannot tell, as for a thread whose parent is not cached, the
-  bot asks Discord as usual. One gap is left: an empty answer that arrives before the event
-  that took the permission away still completes the run.
+  nobody read. So the bot's own permissions are checked before every page. A voice channel
+  also requires Connect, and Discord does not document what it answers without it, so the
+  check covers both. discord.js keeps the bot's roles and the channel's overwrites current
+  from gateway events that need no extra intent, and a thread takes its parent's
+  permissions. When it cannot tell, as for a thread whose parent is not cached, the bot asks
+  Discord as usual.
+- **An empty page counts only while those permissions are current.** Queued backfills keep
+  reading over REST while the gateway link is down, and discord.js hears of no permission
+  change in that time. So when a page arrives empty, the permission is checked again, and
+  unless `permissionsAreCurrent` the run fails like any other error: the scheduler retries
+  it, and the sweep after the reconnect queues the channel again. A page with messages needs
+  no such proof and is stored, so a long backfill keeps going through a drop.
+
+  The signal is the state of the server's own shard together with `guild.available`.
+  `client.isReady()` says nothing here, because it stays true while a shard reconnects. A
+  resumed shard reads `Ready` only after Discord replayed what it missed. A fresh identify
+  marks the server unavailable until its new roles and channels arrive, and the shard reads
+  `Ready` without them after a timeout, which is why both are asked.
+
+  Three gaps are left. An empty answer that arrives before the event that took the
+  permission away still completes the run. So does one that arrives after the link died
+  without closing, until a heartbeat goes unanswered and the shard notices. And a bot in a
+  timeout loses Connect without `permissionsFor` showing it, so a voice channel depends on
+  what Discord answers then, which it does not document.
 - **A channel that holds no messages is refused as well**, so no run ever completes without
   having asked Discord.
 - **A refused run is recorded and not retried.** It writes its failure row and a

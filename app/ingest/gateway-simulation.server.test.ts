@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto'
 import { setImmediate as letVitestReport } from 'node:timers/promises'
 import type { Result } from 'composable-functions'
-import { type Client, Collection, PermissionsBitField } from 'discord.js'
+import {
+  type Client,
+  Collection,
+  PermissionsBitField,
+  Status,
+} from 'discord.js'
 import { vi } from 'vitest'
 import { ownerContext } from '~/business/auth.server'
 import {
@@ -46,6 +51,7 @@ type SimulatedChannel = {
   discordChannelId: string
   isArchived: boolean
   isExcusedUntilItsNextPost: boolean
+  isKnownToBeRefused: boolean
   isRefused: boolean
   isRefusedByAnEmptyAnswer: boolean
   isThread: boolean
@@ -58,18 +64,33 @@ type QueuedJob = {
   run: () => Promise<void>
 }
 
-const readWithoutReadMessageHistory = makeChannelHistoryFetcher({
-  channels: {
-    fetch: async () => ({
-      isDMBased: () => false,
-      isTextBased: () => true,
-      isVoiceBased: () => false,
-      messages: { fetch: async () => new Collection() },
-      permissionsFor: () => new PermissionsBitField('ViewChannel'),
-    }),
-  },
-  user: {},
-} as unknown as Client)
+function readAnEmptyAnswer({
+  isConnected,
+  isKnownToBeRefused,
+}: {
+  isConnected: boolean
+  isKnownToBeRefused: boolean
+}) {
+  return makeChannelHistoryFetcher({
+    channels: {
+      fetch: async () => ({
+        guild: {
+          available: true,
+          shard: { status: isConnected ? Status.Ready : Status.Connecting },
+        },
+        isDMBased: () => false,
+        isTextBased: () => true,
+        isVoiceBased: () => false,
+        messages: { fetch: async () => new Collection() },
+        permissionsFor: () =>
+          new PermissionsBitField(
+            isKnownToBeRefused ? 'ViewChannel' : 'ReadMessageHistory'
+          ),
+      }),
+    },
+    user: {},
+  } as unknown as Client)
+}
 
 let issuedSnowflakes = 0
 
@@ -116,6 +137,7 @@ function openChannel(name: string, { isThread }: { isThread: boolean }) {
     discordChannelId: nextSnowflake(),
     isArchived: false,
     isExcusedUntilItsNextPost: false,
+    isKnownToBeRefused: false,
     isRefused: false,
     isRefusedByAnEmptyAnswer: false,
     isThread,
@@ -161,7 +183,7 @@ async function missingMessagesOf(channel: SimulatedChannel) {
     .map((discordMessageId) => `${discordMessageId} in ${channel.name}`)
 }
 
-function simulateDiscord(events: string[]) {
+function simulateDiscord(events: string[], isConnected: () => boolean) {
   const channels = [
     openChannel('the channel', { isThread: false }),
     openChannel('thread A', { isThread: true }),
@@ -193,22 +215,30 @@ function simulateDiscord(events: string[]) {
     events.push(`  asks for ${channel.name} after ${afterDiscordMessageId}`)
     answer()
 
-    if (channel.isRefused) {
+    if (channel.isRefused && !channel.isRefusedByAnEmptyAnswer) {
       channel.isExcusedUntilItsNextPost ||= channel.isArchived
-
-      if (channel.isRefusedByAnEmptyAnswer) {
-        return await readWithoutReadMessageHistory(request)
-      }
 
       throw new ChannelHistoryRefusedError('Missing Access')
     }
 
-    return channel.messages
-      .filter(
-        ({ discordMessageId }) =>
-          BigInt(discordMessageId) > BigInt(afterDiscordMessageId)
-      )
-      .slice(0, limit)
+    const page = channel.isRefused
+      ? []
+      : channel.messages
+          .filter(
+            ({ discordMessageId }) =>
+              BigInt(discordMessageId) > BigInt(afterDiscordMessageId)
+          )
+          .slice(0, limit)
+
+    if (page.length > 0) return page
+
+    channel.isExcusedUntilItsNextPost ||=
+      channel.isArchived && channel.isKnownToBeRefused
+
+    return await readAnEmptyAnswer({
+      isConnected: isConnected(),
+      isKnownToBeRefused: channel.isKnownToBeRefused,
+    })(request)
   }
 
   const isChannelGone: IsChannelGone = async (discordChannelId) => {
@@ -239,6 +269,13 @@ function simulateDiscord(events: string[]) {
     },
     isChannelGone,
     isDown: () => answersLeft === 0,
+    learnPermissions: () => {
+      if (!isConnected()) return
+
+      for (const channel of channels) {
+        channel.isKnownToBeRefused = channel.isRefusedByAnEmptyAnswer
+      }
+    },
     observeChannels: () => channels.filter(isActive).map(observe),
     observeChannelsWithoutMessages: () => [],
     threads,
@@ -252,7 +289,7 @@ async function simulate(seed: number) {
     items[Math.floor(random() * items.length)]
 
   const events: string[] = []
-  const discord = simulateDiscord(events)
+  const discord = simulateDiscord(events, () => isConnected)
   const forgetsUnfinishedRuns = chance(0.5)
   let isUnreliable = true
   let isRunning = false
@@ -326,6 +363,7 @@ async function simulate(seed: number) {
   async function changeAccess(channel: SimulatedChannel) {
     channel.isRefused = !channel.isRefused
     channel.isRefusedByAnEmptyAnswer = channel.isRefused && chance(0.5)
+    discord.learnPermissions()
 
     await happen(
       `Discord ${channel.isRefused ? 'refuses' : 'allows'} reading ${channel.name}${channel.isRefusedByAnEmptyAnswer ? ', with an empty answer' : ''}`
@@ -336,6 +374,7 @@ async function simulate(seed: number) {
     if (isConnected) return
 
     isConnected = true
+    discord.learnPermissions()
 
     if (isUnreliable && isRunning && chance(0.3)) {
       await post(oneOf(discord.channels), 1)
@@ -392,7 +431,7 @@ async function simulate(seed: number) {
             await lookUp()
           }
         } catch (error) {
-          if (!discord.isDown()) throw error
+          if (!discord.isDown() && isConnected) throw error
 
           queue.push(job)
         }

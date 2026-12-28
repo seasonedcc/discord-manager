@@ -19,6 +19,7 @@ import {
   PermissionFlagsBits,
   RESTJSONErrorCodes,
   ReactionType,
+  Status,
 } from 'discord.js'
 import type { z } from 'zod'
 import { ownerContext } from '~/business/auth.server'
@@ -423,13 +424,24 @@ function holdsMessages(channel: Channel): channel is GuildTextBasedChannel {
   return !channel.isDMBased() && channel.isTextBased()
 }
 
-function mayNotReadHistory(client: Client, channel: GuildTextBasedChannel) {
+function refuseWithoutPermission(
+  client: Client,
+  channel: GuildTextBasedChannel
+) {
   const permissions = client.user && channel.permissionsFor(client.user)
   const required = channel.isVoiceBased()
     ? [PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.Connect]
     : PermissionFlagsBits.ReadMessageHistory
 
-  return permissions?.has(required) === false
+  if (permissions?.has(required) !== false) return
+
+  throw new ChannelHistoryRefusedError(
+    'The bot lacks a permission that reading the history requires'
+  )
+}
+
+function permissionsAreCurrent({ guild }: GuildTextBasedChannel) {
+  return guild.available && guild.shard.status === Status.Ready
 }
 
 async function fetchMessagesAfter(
@@ -447,16 +459,22 @@ async function fetchMessagesAfter(
       throw new ChannelHistoryRefusedError('The channel holds no messages')
     }
 
-    if (mayNotReadHistory(client, channel)) {
-      throw new ChannelHistoryRefusedError(
-        'The bot lacks a permission that reading the history requires'
-      )
-    }
+    refuseWithoutPermission(client, channel)
 
     const messages = await channel.messages.fetch({
       after: afterDiscordMessageId,
       limit,
     })
+
+    if (messages.size === 0) {
+      refuseWithoutPermission(client, channel)
+
+      if (!permissionsAreCurrent(channel)) {
+        throw new Error(
+          'Discord answered with no messages while the bot could not hear about permission changes, so the history may be there and out of reach'
+        )
+      }
+    }
 
     return [...messages.values()]
   } catch (error) {
