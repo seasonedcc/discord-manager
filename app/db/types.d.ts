@@ -45,6 +45,26 @@ export interface BackfillRunUnreadReactions {
   messageId: string;
 }
 
+export interface BackfillSweepCompletions {
+  backfillSweepId: string;
+  checkedChannelCount: number;
+  createdAt: Generated<string>;
+  id: string;
+  queuedChannelCount: number;
+}
+
+export interface BackfillSweepFailures {
+  backfillSweepId: string;
+  createdAt: Generated<string>;
+  errorMessage: string;
+  id: string;
+}
+
+export interface BackfillSweeps {
+  createdAt: Generated<string>;
+  id: string;
+}
+
 export interface BookmarkAdditions {
   createdAt: Generated<string>;
   id: string;
@@ -412,6 +432,9 @@ export interface DB {
   backfillRunProgress: BackfillRunProgress;
   backfillRuns: BackfillRuns;
   backfillRunUnreadReactions: BackfillRunUnreadReactions;
+  backfillSweepCompletions: BackfillSweepCompletions;
+  backfillSweepFailures: BackfillSweepFailures;
+  backfillSweeps: BackfillSweeps;
   bookmarkAdditions: BookmarkAdditions;
   bookmarkReasonAssignments: BookmarkReasonAssignments;
   bookmarkReasonDetailRevisions: BookmarkReasonDetailRevisions;
