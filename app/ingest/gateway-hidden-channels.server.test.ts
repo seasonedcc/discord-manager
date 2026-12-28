@@ -367,6 +367,7 @@ function discordHolding(...channels: DiscordChannel[]) {
         channel.isHidden = false
         await announce(channel)
       },
+      payloadOf: fullPayloadOf,
       resume: async () => {
         client.emit(Events.ShardResume, 0, 0)
         await settle()
@@ -396,6 +397,12 @@ function discordHolding(...channels: DiscordChannel[]) {
     },
     startTheBot,
   }
+}
+
+async function soonAs(hasHappened: () => Promise<boolean>) {
+  for (let turn = 0; turn < 1000; turn += 1) if (await hasHappened()) return
+
+  throw new Error('expected it to happen by now')
 }
 
 async function runEveryJob() {
@@ -797,6 +804,26 @@ describe('registerGatewayListeners', () => {
     expect(await outcomesOfRunsOn(thread)).toEqual(['completed', 'completed'])
   })
 
+  it('queues nothing for a new thread, or for what is said in it', async () => {
+    const thread = aThreadOf(aChannel(), { isMissingFromTheGateway: true })
+    const bot = await discordHolding(thread).startTheBot()
+
+    thread.isArchived = true
+    await bot.connect()
+    await runEveryJob()
+
+    thread.isArchived = false
+    await bot.dispatch(GatewayDispatchEvents.ThreadCreate, {
+      ...bot.payloadOf(thread),
+      newly_created: true,
+    })
+    await bot.post(thread)
+    await runEveryJob()
+
+    expect(await outcomesOfRunsOn(thread)).toEqual([])
+    expect((await readMessagesOf(thread)).messageIds).toHaveLength(1)
+  })
+
   it('brings back what a thread missed before the bot was added to it', async () => {
     const thread = aThreadOf(aChannel())
     const bot = await discordHolding(aChannel(), thread).startTheBot()
@@ -885,15 +912,17 @@ describe('registerGatewayListeners', () => {
     })
   })
 
-  it('asks nothing about the active threads of a hidden channel when it connects', async () => {
+  it('asks nothing about the threads it already holds, or those of a hidden channel, when it connects', async () => {
+    const open = aChannel()
     const secret = aChannel({ isHidden: true })
-    const thread = aThreadOf(secret, { isListedWhileHidden: true })
-    const bot = await discordHolding(aChannel(), secret, thread).startTheBot()
+    const held = aThreadOf(open)
+    const kept = aThreadOf(secret, { isListedWhileHidden: true })
+    const bot = await discordHolding(open, secret, held, kept).startTheBot()
 
     await bot.connect()
 
     expect(bot.asked).toEqual([])
-    expect(await storedUnder(thread)).toEqual([])
+    expect(await listedNames()).toEqual([open.name, held.name].sort())
   })
 
   it.each([{ told: 'the channel' }, { told: 'the threads' }])(
@@ -920,6 +949,29 @@ describe('registerGatewayListeners', () => {
       expect(await isStoredAsArchived(last)).toBe(true)
     }
   )
+
+  it('records each thread as it is when its turn comes after an edit of its channel', async () => {
+    const known = aChannel()
+    const threads = Array.from({ length: 6 }, () => aThreadOf(known))
+    const [first] = threads
+    const last = threads[5]
+    const bot = await discordHolding(known, ...threads).startTheBot()
+
+    await bot.connect()
+
+    known.name = `renamed-${known.id}`
+    bot.tellOf(known)
+
+    await soonAs(async () => (await categoryOf(first)) === known.name)
+
+    expect(await categoryOf(last)).not.toBe(known.name)
+
+    last.name = `renamed-${last.id}`
+    bot.tellOf(last)
+    await bot.settle()
+
+    expect(await listedNames()).toContain(last.name)
+  })
 
   it('leaves out a thread that is hidden again before its turn comes', async () => {
     const secret = aChannel({ isHidden: true })
@@ -964,7 +1016,7 @@ describe('registerGatewayListeners', () => {
     const bot = await discordHolding(...channels).startTheBot()
     const connecting = bot.connect()
 
-    while ((await storedUnder(first)).length === 0);
+    await soonAs(async () => (await storedUnder(first)).length > 0)
 
     expect(await storedUnder(last)).toEqual([])
 
@@ -1016,6 +1068,35 @@ describe('registerGatewayListeners', () => {
       }
     }
   )
+
+  it('settles every thread of the server when the thread list names no channel, and none when it is about another server', async () => {
+    const archivedMeanwhile = aThreadOf(aChannel())
+    const stillActive = aThreadOf(aChannel())
+    const bot = await discordHolding(
+      archivedMeanwhile,
+      stillActive
+    ).startTheBot()
+
+    await bot.connect()
+    await bot.dispatch(GatewayDispatchEvents.ThreadListSync, {
+      guild_id: nextSnowflake(),
+      members: [],
+      threads: [],
+    })
+
+    expect(await isStoredAsArchived(archivedMeanwhile)).toBe(false)
+    expect(await isStoredAsArchived(stillActive)).toBe(false)
+
+    archivedMeanwhile.isArchived = true
+    await bot.dispatch(GatewayDispatchEvents.ThreadListSync, {
+      guild_id: ownerContext().owner.guildId,
+      members: [],
+      threads: [bot.payloadOf(stillActive)],
+    })
+
+    expect(await isStoredAsArchived(archivedMeanwhile)).toBe(true)
+    expect(await isStoredAsArchived(stillActive)).toBe(false)
+  })
 
   it.each([{ first: 'the channel' }, { first: 'the thread list' }])(
     'does not take a remembered thread for active when the channel is shown after a resumed connection, with $first first',

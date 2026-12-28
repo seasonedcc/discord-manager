@@ -852,9 +852,7 @@ function registerGatewayListeners(
     if (channel.isDMBased()) return
 
     const channelsUnderIt = channel.guild.channels.cache.filter(
-      (candidate) =>
-        candidate.parentId === channel.id &&
-        (!candidate.isThread() || isActiveThread(candidate))
+      ({ parentId }) => parentId === channel.id
     )
     const withActiveThreads = [
       channel.id,
@@ -888,10 +886,7 @@ function registerGatewayListeners(
 
   client.on(Events.ThreadUpdate, async (_oldThread, newThread) => {
     await snapshot(newThread)
-
-    if (isActiveThread(newThread)) {
-      await backfillWhatIsMissingFrom([newThread.id])
-    }
+    await backfillWhatIsMissingFrom([newThread.id])
   })
 
   client.ws.on(

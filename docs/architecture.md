@@ -782,12 +782,12 @@ shares.
   marks the same gap. A store that refuses these rows stops the daemon, as it does for a
   connection: a live message would otherwise hide the gap for good.
 - **Showing a channel queues only what is missing.** A `channelUpdate` for a visible channel
-  records it, with the channels and active threads under it, and queues a backfill for the
-  channel and each of those threads that needs one. The store decides, not the state
-  discord.js had before, so any edit of a visible channel does the same. A channel needs a
-  backfill when its newest run did not complete, when it has none, or when it is a thread
-  unarchived since that run started. A run in progress counts as not completed, because it may
-  have read Discord before the channel was hidden.
+  records it, with the channels and threads under it, and queues a backfill for the channel
+  and each of its active threads that needs one. The store decides, not the state discord.js
+  had before, so any edit of a visible channel does the same. A channel needs a backfill when
+  its newest run did not complete, when it has none, or when it is a thread unarchived since
+  that run started. A run in progress counts as not completed, because it may have read
+  Discord before the channel was hidden.
 - **The thread list settles which threads archived meanwhile.** discord.js remembers the
   threads of a hidden channel as they were, so a `channelUpdate` records nothing about their
   archived state. The `THREAD_LIST_SYNC` that Discord sends when the bot gains access names
@@ -799,13 +799,12 @@ shares.
   a rename, an archiving or a hiding that arrives in between is newer than anything read up
   front. The loops look each channel up again when its turn comes and leave out the ones that
   are hidden or gone by then. The snapshot of a new connection does the same.
-- **No answer over REST touches what discord.js remembers.** An answer written before Discord
-  hid a channel can arrive after the event that hid it. Taken into the cache it would clear
-  the flag, and with it the permission check. `listChannels` and `listActiveThreads` therefore
-  read Discord's plain answer. The one thing the cache is given is an active thread the
-  gateway did not announce, asked for by id when the bot connects, because discord.js drops
-  the live messages of a thread it does not hold. A thread of a hidden channel is not asked
-  for.
+- **A listing over REST never touches what discord.js remembers.** An answer written before
+  Discord hid a channel can arrive after the event that hid it. Taken into the cache it would
+  clear the flag, and with it the permission check. `listChannels` and `listActiveThreads`
+  therefore read Discord's plain answer. An active thread the gateway did not announce is
+  asked for by id when the bot connects, because discord.js drops the live messages of a
+  thread it does not hold. A thread of a hidden channel is not asked for.
 - **No change of visibility starts a sweep.** A category edited for fifty channels queues at
   most one backfill for each of them and for each of their active threads, and looks up no
   other channel.
@@ -925,7 +924,8 @@ and without a second signal every reconnect would pay a REST backfill for every 
 bot ever saw. `channel_archivings` / `channel_unarchivings` carry that signal:
 
 - `recordChannelArchiving` and `recordChannelUnarchiving` append only on a transition,
-  driven by the `threadUpdate` / `threadCreate` snapshots the gateway observes live.
+  driven by the `threadUpdate` / `threadCreate` snapshots the gateway observes live and by
+  the thread list Discord sends when the bot gains access to a channel.
 - `recordIncomingMessage` records the unarchiving itself, in the message's own transaction
   and ahead of it, when a live message reaches a thread the store holds as archived. Posting
   revives a thread in Discord, and the message can be the only sign of it: after a restart an
