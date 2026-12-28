@@ -5,6 +5,7 @@ import { env, requireEnvironment } from '~/env.server'
 import { makeSchedulerRunner } from '~/framework/scheduler.server'
 import {
   makeChannelHistoryFetcher,
+  makeLastMessageIdsFetcher,
   registerGatewayListeners,
   startGatewayHeartbeat,
 } from './gateway.server'
@@ -27,6 +28,7 @@ const scheduler = makeSchedulerRunner(jobs)
 
 registerGatewayListeners(client, {
   fetchChannelHistory: makeChannelHistoryFetcher(client),
+  fetchLastMessageIds: makeLastMessageIdsFetcher(client),
 })
 
 scheduler.start()

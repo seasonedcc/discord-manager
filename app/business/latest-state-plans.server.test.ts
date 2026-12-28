@@ -7,6 +7,7 @@ import {
   reconcileThreadArchivings,
   recordChannelArchiving,
   recordChannelSnapshot,
+  runBackfillSweep,
 } from '~/business/ingestion.server'
 import { listMembers } from '~/business/members.server'
 import { readMessageSendStatus } from '~/business/sending.server'
@@ -30,6 +31,7 @@ const latestStateTables = [
   'backfill_run_completions',
   'backfill_run_failures',
   'backfill_run_unread_reactions',
+  'backfill_sweep_completions',
   'channel_topic_changes',
   'channel_topic_clearings',
   'channel_category_changes',
@@ -51,6 +53,8 @@ const unindexedForeignKeyChildren = [
   'thread_creations',
   'thread_creation_failures',
   'thread_creation_skips',
+  'backfill_sweep_completions',
+  'backfill_sweep_failures',
 ]
 
 const latestChannelDetailsStep =
@@ -242,6 +246,41 @@ describe('listBackfillableChannels', () => {
         reaches: [
           ...latestArchivedStateSteps,
           'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=? AND created_at>?)',
+        ],
+      }
+    )
+  })
+})
+
+describe('runBackfillSweep', () => {
+  it('looks up each listed channel’s newest backfill run and newest message instead of reading every one', async () => {
+    const channels = await db()
+      .selectFrom('channels')
+      .select('discordChannelId')
+      .where('id', 'in', busyGuild.channelIds)
+      .execute()
+
+    await expectEveryPlan(
+      () =>
+        fromSuccess(runBackfillSweep)(
+          {
+            fetchLastMessageIds: async () =>
+              channels.map(({ discordChannelId }) => ({
+                discordChannelId,
+                lastDiscordMessageId: '1',
+              })),
+          },
+          busyGuild.context
+        ),
+      {
+        latestStateTables,
+        scanning: ['guilds', 'json_each', ...unindexedForeignKeyChildren],
+        reaches: [
+          ...latestArchivedStateSteps,
+          'SEARCH channels USING INDEX sqlite_autoindex_channels_2 (discord_channel_id=?)',
+          'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=?)',
+          'SEARCH backfill_run_completions USING COVERING INDEX backfill_run_completions_run_id_created_at_index (backfill_run_id=?)',
+          'SEARCH messages USING INDEX messages_channel_id_discord_created_at_index (channel_id=?)',
         ],
       }
     )

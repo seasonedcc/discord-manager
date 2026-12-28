@@ -11,6 +11,7 @@ import type { z } from 'zod'
 import { ownerContext } from '~/business/auth.server'
 import {
   type FetchChannelHistory,
+  type FetchLastMessageIds,
   gatewayHeartbeatIntervalMinutes,
 } from '~/business/ingestion.common'
 import {
@@ -295,10 +296,12 @@ async function handleGatewayConnected({
   activeThreadDiscordChannelIds,
   channels,
   fetchChannelHistory,
+  fetchLastMessageIds,
 }: {
   activeThreadDiscordChannelIds?: string[]
   channels: ObservedChannel[]
   fetchChannelHistory: FetchChannelHistory
+  fetchLastMessageIds: FetchLastMessageIds
 }) {
   const connection = await recordGatewayConnection({}, ownerContext())
 
@@ -313,7 +316,7 @@ async function handleGatewayConnected({
     )
   }
 
-  backfillIngestedChannels.enqueue({ fetchChannelHistory })
+  backfillIngestedChannels.enqueue({ fetchChannelHistory, fetchLastMessageIds })
 
   return connection
 }
@@ -372,6 +375,26 @@ function makeChannelHistoryFetcher(client: Client): FetchChannelHistory {
   }
 }
 
+function makeLastMessageIdsFetcher(client: Client): FetchLastMessageIds {
+  return async () => {
+    const guild = client.guilds.cache.get(ownerContext().owner.guildId)
+
+    if (!guild) throw new Error('The bot is not in the configured server')
+
+    const channels = await guild.channels.fetch()
+    const { threads } = await guild.channels.fetchActiveThreads()
+
+    return [...channels.values(), ...threads.values()]
+      .filter((channel) => channel !== null)
+      .map((channel) => ({
+        discordChannelId: channel.id,
+        lastDiscordMessageId: channel.isTextBased()
+          ? channel.lastMessageId
+          : null,
+      }))
+  }
+}
+
 function observeChannel(channel: GuildBasedChannel): ObservedChannel {
   return {
     archived:
@@ -414,7 +437,13 @@ async function fetchActiveThreadDiscordChannelIds(client: Client) {
 
 function registerGatewayListeners(
   client: Client,
-  { fetchChannelHistory }: { fetchChannelHistory: FetchChannelHistory }
+  {
+    fetchChannelHistory,
+    fetchLastMessageIds,
+  }: {
+    fetchChannelHistory: FetchChannelHistory
+    fetchLastMessageIds: FetchLastMessageIds
+  }
 ) {
   async function reconnect() {
     await handleGatewayIdentified(client.user?.id)
@@ -424,6 +453,7 @@ function registerGatewayListeners(
         await fetchActiveThreadDiscordChannelIds(client),
       channels: observableChannels(client),
       fetchChannelHistory,
+      fetchLastMessageIds,
     })
   }
 
@@ -563,6 +593,7 @@ export {
   handleReactionRemoved,
   handleReactionsCleared,
   makeChannelHistoryFetcher,
+  makeLastMessageIdsFetcher,
   observeAttachments,
   observeEmbeds,
   observeReactions,

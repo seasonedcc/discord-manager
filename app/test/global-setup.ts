@@ -19,7 +19,7 @@ async function setup() {
   process.env.DATABASE_PATH = path.join(unitStoresFolder, 'migrated.db')
   process.env.DISCORD_BOT_TOKEN ??= 'unit-test-bot-token'
   process.env.DISCORD_OWNER_USER_ID ??= 'unit-test-owner-user-id'
-  process.env.DISCORD_GUILD_ID ??= 'unit-test-guild-id'
+  process.env.DISCORD_GUILD_ID ??= '10000000000000001'
 
   rmSync(unitStoresFolder, { force: true, recursive: true })
 

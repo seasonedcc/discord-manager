@@ -9,7 +9,9 @@ import { newId } from '~/framework/db.server'
 import { makeJob } from '~/framework/scheduler.server'
 import {
   type BackfilledMessage,
+  type ChannelLastMessageId,
   type FetchChannelHistory,
+  type FetchLastMessageIds,
   backfillPageLimit,
   backfillPageSize,
   bookmarkReactionEmoji,
@@ -125,6 +127,13 @@ const recordMessageReactionSchema = z.object({
 const recordMessageReactionClearingSchema = z.object({
   discordMessageId: z.string().min(1),
   emoji: observedEmojiSchema.optional(),
+})
+
+const runBackfillSweepSchema = z.object({
+  fetchLastMessageIds: z.custom<FetchLastMessageIds>(
+    (value) => typeof value === 'function',
+    { message: 'A Discord last-message transport is required' }
+  ),
 })
 
 const runChannelBackfillSchema = z.object({
@@ -1128,15 +1137,22 @@ const recordMessageReactionClearing = applySchema(
   }
 })
 
+function newestMessageIdOf(eb: ExpressionBuilder<DB, 'channels'>) {
+  return eb
+    .selectFrom('messages')
+    .select('messages.discordMessageId')
+    .whereRef('messages.channelId', '=', 'channels.id')
+    .orderBy('messages.discordCreatedAt', 'desc')
+    .orderBy(sql`cast(messages.discord_message_id as integer)`, 'desc')
+    .orderBy('messages.id', 'desc')
+    .limit(1)
+}
+
 function newestBackfillCursor(channelId: string) {
   return db()
-    .selectFrom('messages')
-    .select('discordMessageId')
-    .where('channelId', '=', channelId)
-    .orderBy('discordCreatedAt', 'desc')
-    .orderBy(sql`cast(discord_message_id as integer)`, 'desc')
-    .orderBy('id', 'desc')
-    .limit(1)
+    .selectFrom('channels')
+    .select((eb) => newestMessageIdOf(eb).as('discordMessageId'))
+    .where('channels.id', '=', channelId)
     .executeTakeFirst()
 }
 
@@ -1379,17 +1395,12 @@ const runChannelBackfill = applySchema(
   }
 })
 
-const listBackfillableChannelsSchema = z.object({})
-
-const listBackfillableChannels = applySchema(
-  listBackfillableChannelsSchema,
-  ingestionContextSchema
-)(async (_input, context) => {
-  return await db()
+function backfillableChannels(guildId: string) {
+  return db()
     .selectFrom('channels')
     .innerJoin('guilds', 'guilds.id', 'channels.guildId')
     .select('channels.id')
-    .where('guilds.discordGuildId', '=', context.owner.guildId)
+    .where('guilds.discordGuildId', '=', guildId)
     .where(({ exists, not, selectFrom }) =>
       not(
         exists(
@@ -1416,7 +1427,117 @@ const listBackfillableChannels = applySchema(
     .orderBy('channels.createdAt', 'asc')
     .orderBy('channels.discordChannelId', 'asc')
     .orderBy('channels.id', 'asc')
-    .execute()
+}
+
+function newestBackfillRunOf(eb: ExpressionBuilder<DB, 'channels'>) {
+  return eb
+    .selectFrom('backfillRuns')
+    .select('backfillRuns.id')
+    .whereRef('backfillRuns.channelId', '=', 'channels.id')
+    .orderBy('backfillRuns.createdAt', 'desc')
+    .orderBy('backfillRuns.id', 'desc')
+    .limit(1)
+}
+
+function upToDateChannelsAmong(lastMessageIds: ChannelLastMessageId[]) {
+  return db()
+    .selectFrom(
+      sql<ChannelLastMessageId>`(
+        select
+          value ->> 'discordChannelId' as discord_channel_id,
+          value ->> 'lastDiscordMessageId' as last_discord_message_id
+        from json_each(${JSON.stringify(lastMessageIds)})
+      )`.as('listedChannels')
+    )
+    .innerJoin(
+      'channels',
+      'channels.discordChannelId',
+      'listedChannels.discordChannelId'
+    )
+    .innerJoin('backfillRunCompletions', (join) =>
+      join.on((eb) =>
+        eb('backfillRunCompletions.backfillRunId', '=', newestBackfillRunOf(eb))
+      )
+    )
+    .select('channels.id')
+    .where((eb) =>
+      eb.or([
+        eb('listedChannels.lastDiscordMessageId', 'is', null),
+        eb(
+          eb.cast('listedChannels.lastDiscordMessageId', 'integer'),
+          '<=',
+          eb.cast(newestMessageIdOf(eb), 'integer')
+        ),
+      ])
+    )
+}
+
+const listBackfillableChannelsSchema = z.object({})
+
+const listBackfillableChannels = applySchema(
+  listBackfillableChannelsSchema,
+  ingestionContextSchema
+)(
+  async (_input, context) =>
+    await backfillableChannels(context.owner.guildId).execute()
+)
+
+const runBackfillSweep = applySchema(
+  runBackfillSweepSchema,
+  ingestionContextSchema
+)(async ({ fetchLastMessageIds }, context) => {
+  const sweep = await db()
+    .insertInto('backfillSweeps')
+    .values({ id: newId() })
+    .returning('id')
+    .executeTakeFirstOrThrow()
+
+  try {
+    const lastMessageIds = await fetchLastMessageIds()
+    const channels = await backfillableChannels(context.owner.guildId)
+      .select((eb) =>
+        eb('channels.id', 'in', upToDateChannelsAmong(lastMessageIds)).as(
+          'isUpToDate'
+        )
+      )
+      .execute()
+    const channelIds = channels
+      .filter((channel) => !channel.isUpToDate)
+      .map((channel) => channel.id)
+
+    await db()
+      .insertInto('backfillSweepCompletions')
+      .values({
+        backfillSweepId: sweep.id,
+        checkedChannelCount: channels.length,
+        id: newId(),
+        queuedChannelCount: channelIds.length,
+      })
+      .execute()
+
+    return {
+      backfillSweepId: sweep.id,
+      channelIds,
+      outcome: 'completed' as const,
+    }
+  } catch (error) {
+    await db()
+      .insertInto('backfillSweepFailures')
+      .values({
+        backfillSweepId: sweep.id,
+        errorMessage: error instanceof Error ? error.message : String(error),
+        id: newId(),
+      })
+      .execute()
+
+    const channels = await fromSuccess(listBackfillableChannels)({}, context)
+
+    return {
+      backfillSweepId: sweep.id,
+      channelIds: channels.map((channel) => channel.id),
+      outcome: 'failed' as const,
+    }
+  }
 })
 
 const backfillChannel = makeJob(
@@ -1439,16 +1560,18 @@ const backfillIngestedChannels = makeJob(
   'backfillIngestedChannels',
   async ({
     fetchChannelHistory,
+    fetchLastMessageIds,
   }: {
     fetchChannelHistory: FetchChannelHistory
+    fetchLastMessageIds: FetchLastMessageIds
   }) => {
-    const channels = await fromSuccess(listBackfillableChannels)(
-      {},
+    const { channelIds } = await fromSuccess(runBackfillSweep)(
+      { fetchLastMessageIds },
       ownerContext()
     )
 
-    for (const channel of channels) {
-      backfillChannel.enqueue({ channelId: channel.id, fetchChannelHistory })
+    for (const channelId of channelIds) {
+      backfillChannel.enqueue({ channelId, fetchChannelHistory })
     }
   },
   { dedupe: true }
@@ -1491,6 +1614,8 @@ export {
   recordOwnerBookmarkReaction,
   recordOwnerBookmarkReactionClearing,
   recordOwnerBookmarkReactionRemoval,
+  runBackfillSweep,
+  runBackfillSweepSchema,
   runChannelBackfill,
   runChannelBackfillSchema,
 }

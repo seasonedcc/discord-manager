@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
+import { fromSuccess } from 'composable-functions'
 import {
-  type Client,
+  ChannelType,
+  Client,
   Collection,
   Events,
   type Message,
@@ -8,15 +10,21 @@ import {
   MessageReferenceType,
   MessageType,
   ReactionType,
+  Routes,
 } from 'discord.js'
 import { ownerContext } from '~/business/auth.server'
 import {
+  type BackfilledMessage,
   gatewayHeartbeatIntervalMinutes,
   gatewaySilenceThresholdMinutes,
 } from '~/business/ingestion.common'
-import { backfillIngestedChannels } from '~/business/ingestion.server'
+import {
+  backfillIngestedChannels,
+  runChannelBackfill,
+} from '~/business/ingestion.server'
 import { newId } from '~/framework/db.server'
 import { makeJob, makeSchedulerRunner } from '~/framework/scheduler.server'
+import { createChannel, createMessage } from '~/test/fixtures'
 import { db, describe, expect, it, vi } from '~/test/prelude'
 import {
   type ObservedChannel,
@@ -33,6 +41,7 @@ import {
   handleReactionRemoved,
   handleReactionsCleared,
   makeChannelHistoryFetcher,
+  makeLastMessageIdsFetcher,
   observeReactions,
   registerGatewayListeners,
   startGatewayHeartbeat,
@@ -45,6 +54,11 @@ function deferred() {
   })
 
   return { promise, resolve }
+}
+
+const quietDiscord = {
+  fetchChannelHistory: async () => [],
+  fetchLastMessageIds: async () => [],
 }
 
 const configuredGuildId = ownerContext().owner.guildId
@@ -588,11 +602,10 @@ describe('handleGatewayConnected', () => {
     const enqueue = vi
       .spyOn(backfillIngestedChannels, 'enqueue')
       .mockImplementation(() => {})
-    const fetchChannelHistory = async () => []
 
     const result = await handleGatewayConnected({
       channels: [channel, channelOfAnotherServer],
-      fetchChannelHistory,
+      ...quietDiscord,
     })
 
     if (!result.success)
@@ -621,7 +634,7 @@ describe('handleGatewayConnected', () => {
       .execute()
 
     expect(ignored).toHaveLength(0)
-    expect(enqueue).toHaveBeenCalledWith({ fetchChannelHistory })
+    expect(enqueue).toHaveBeenCalledWith(quietDiscord)
 
     enqueue.mockRestore()
   })
@@ -642,7 +655,7 @@ describe('handleGatewayConnected', () => {
       handleGatewayConnected({
         activeThreadDiscordChannelIds: [],
         channels: [],
-        fetchChannelHistory: async () => [],
+        ...quietDiscord,
       })
     ).rejects.toThrow('the sweep was asked for')
 
@@ -660,11 +673,10 @@ describe('handleGatewayConnected', () => {
     const enqueue = vi
       .spyOn(backfillIngestedChannels, 'enqueue')
       .mockImplementation(() => {})
-    const fetchChannelHistory = async () => []
 
-    await handleGatewayConnected({ channels: [], fetchChannelHistory })
+    await handleGatewayConnected({ channels: [], ...quietDiscord })
 
-    expect(enqueue).toHaveBeenCalledWith({ fetchChannelHistory })
+    expect(enqueue).toHaveBeenCalledWith(quietDiscord)
     expect(await channelArchivingsOf(thread.discordChannelId)).toHaveLength(0)
 
     enqueue.mockRestore()
@@ -985,7 +997,7 @@ describe('registerGatewayListeners', () => {
       .spyOn(backfillIngestedChannels, 'enqueue')
       .mockImplementation(() => {})
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     const startup = [
       ...(await fire(handlers, Events.ShardReady, 0)),
@@ -1025,7 +1037,7 @@ describe('registerGatewayListeners', () => {
       .spyOn(backfillIngestedChannels, 'enqueue')
       .mockImplementation(() => {})
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.ShardReady, 0)
 
@@ -1048,7 +1060,7 @@ describe('registerGatewayListeners', () => {
       handlers,
     })
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     const [drop] = await fire(handlers, Events.ShardReconnecting, 0)
 
@@ -1070,7 +1082,7 @@ describe('registerGatewayListeners', () => {
       handlers,
     })
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     const [drop] = await fire(
       handlers,
@@ -1100,16 +1112,89 @@ describe('registerGatewayListeners', () => {
     const enqueue = vi
       .spyOn(backfillIngestedChannels, 'enqueue')
       .mockImplementation(() => {})
-    const fetchChannelHistory = async () => []
 
-    registerGatewayListeners(client, { fetchChannelHistory })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.ShardReady, client)
 
     expect(handlers.has(Events.ShardResume)).toBe(true)
-    expect(enqueue).toHaveBeenCalledWith({ fetchChannelHistory })
+    expect(enqueue).toHaveBeenCalledWith(quietDiscord)
 
     enqueue.mockRestore()
+  })
+
+  it('asks Discord what is new when the sweep runs, so a second reconnect while it waits misses nothing', async () => {
+    const guild = await configuredGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const { discordMessageId } = await createMessage({ channelId: channel.id })
+    const missed: BackfilledMessage = {
+      attachments: [],
+      author: {
+        discordUserId: randomUUID(),
+        displayName: `display-name-${randomUUID()}`,
+        username: `username-${randomUUID()}`,
+      },
+      content: `content-${randomUUID()}`,
+      discordCreatedAt: new Date().toISOString(),
+      discordMessageId: (BigInt(discordMessageId) + 1n).toString(),
+      embeds: [],
+      mentionedDiscordUserIds: [],
+      reactions: [],
+    }
+
+    await fromSuccess(runChannelBackfill)(
+      { channelId: channel.id, fetchChannelHistory: async () => [] },
+      ownerContext()
+    )
+
+    let lastDiscordMessageId = discordMessageId
+    const fetchLastMessageIds = vi.fn(async () => [
+      { discordChannelId: channel.discordChannelId, lastDiscordMessageId },
+    ])
+    const handlers = new Map<string, GatewayHandler[]>()
+
+    registerGatewayListeners(
+      fakeGatewayClient({
+        fetchActiveThreads: async () => ({ threads: new Collection() }),
+        handlers,
+      }),
+      {
+        fetchChannelHistory: async ({ discordChannelId }) =>
+          discordChannelId === channel.discordChannelId ? [missed] : [],
+        fetchLastMessageIds,
+      }
+    )
+
+    await fire(handlers, Events.ShardResume, 0)
+    lastDiscordMessageId = missed.discordMessageId
+    await fire(handlers, Events.ShardResume, 0)
+
+    const everyBackfillRan = deferred()
+    const afterTheBackfills = makeJob('afterTheBackfills', async () =>
+      everyBackfillRan.resolve()
+    )
+    const afterTheSweep = makeJob('afterTheSweep', async () =>
+      afterTheBackfills.enqueue(undefined)
+    )
+    const runner = makeSchedulerRunner([
+      backfillIngestedChannels,
+      afterTheSweep,
+      afterTheBackfills,
+    ])
+
+    afterTheSweep.enqueue(undefined)
+    runner.start()
+    await everyBackfillRan.promise
+    await runner.stop()
+
+    expect(fetchLastMessageIds).toHaveBeenCalledTimes(1)
+    expect(
+      await db()
+        .selectFrom('messages')
+        .select('channelId')
+        .where('discordMessageId', '=', missed.discordMessageId)
+        .execute()
+    ).toEqual([{ channelId: channel.id }])
   })
 
   it('reads the active threads from Discord on every reconnect', async () => {
@@ -1131,7 +1216,7 @@ describe('registerGatewayListeners', () => {
       .spyOn(backfillIngestedChannels, 'enqueue')
       .mockImplementation(() => {})
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.ShardResume, client)
 
@@ -1161,13 +1246,12 @@ describe('registerGatewayListeners', () => {
     const enqueue = vi
       .spyOn(backfillIngestedChannels, 'enqueue')
       .mockImplementation(() => {})
-    const fetchChannelHistory = async () => []
 
-    registerGatewayListeners(client, { fetchChannelHistory })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.ShardReady, client)
 
-    expect(enqueue).toHaveBeenCalledWith({ fetchChannelHistory })
+    expect(enqueue).toHaveBeenCalledWith(quietDiscord)
     expect(await channelArchivingsOf(thread.discordChannelId)).toHaveLength(0)
 
     enqueue.mockRestore()
@@ -1183,7 +1267,7 @@ describe('registerGatewayListeners', () => {
     const pinged = randomUUID()
     const delivered = deliveredMessage({ mentions: [pinged] })
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
 
@@ -1203,7 +1287,7 @@ describe('registerGatewayListeners', () => {
       mentions: [],
     })
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
 
@@ -1227,7 +1311,7 @@ describe('registerGatewayListeners', () => {
       type: MessageType.Reply,
     })
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
 
@@ -1256,7 +1340,7 @@ describe('registerGatewayListeners', () => {
       },
     })
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
 
@@ -1275,7 +1359,7 @@ describe('registerGatewayListeners', () => {
       type: MessageType.Reply,
     })
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
 
@@ -1307,7 +1391,7 @@ describe('registerGatewayListeners', () => {
       ],
     })
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
 
@@ -1347,7 +1431,7 @@ describe('registerGatewayListeners', () => {
       content: 'before and after',
     })
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
 
@@ -1380,7 +1464,7 @@ describe('registerGatewayListeners', () => {
       suppressesEmbeds: true,
     })
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
 
@@ -1396,7 +1480,7 @@ describe('registerGatewayListeners', () => {
     })
     const delivered = deliveredMessage({ content: 'the decision log moved' })
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
 
@@ -1448,7 +1532,7 @@ describe('registerGatewayListeners', () => {
     const pinged = randomUUID()
     const delivered = deliveredMessage({ mentions: [] })
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
     await fire(
@@ -1476,7 +1560,7 @@ describe('registerGatewayListeners', () => {
     const shipping = randomUUID()
     const partying = randomUUID()
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
     await fire(
@@ -1520,7 +1604,7 @@ describe('registerGatewayListeners', () => {
     const delivered = deliveredMessage()
     const cheering = randomUUID()
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
     await fire(
@@ -1547,7 +1631,7 @@ describe('registerGatewayListeners', () => {
     const cheering = randomUUID()
     const agreeing = randomUUID()
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
     await fire(
@@ -1587,7 +1671,7 @@ describe('registerGatewayListeners', () => {
     const delivered = deliveredMessage()
     const agreeing = randomUUID()
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
     await fire(
@@ -1616,7 +1700,7 @@ describe('registerGatewayListeners', () => {
     const delivered = deliveredMessage()
     const agreeing = randomUUID()
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
     await fire(
@@ -1651,7 +1735,7 @@ describe('registerGatewayListeners', () => {
     const delivered = deliveredMessage()
     const reacting = randomUUID()
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
     await fire(
@@ -1678,7 +1762,7 @@ describe('registerGatewayListeners', () => {
     })
     const delivered = deliveredMessage()
 
-    registerGatewayListeners(client, { fetchChannelHistory: async () => [] })
+    registerGatewayListeners(client, quietDiscord)
 
     await fire(handlers, Events.MessageCreate, delivered)
     await fire(handlers, Events.MessageUpdate, delivered, {
@@ -1930,6 +2014,146 @@ describe('makeChannelHistoryFetcher', () => {
     })
 
     expect(observed.repliedTo).toBeUndefined()
+  })
+})
+
+describe('makeLastMessageIdsFetcher', () => {
+  const textChannelId = '200000000000000001'
+  const emptyChannelId = '200000000000000002'
+  const forumId = '200000000000000003'
+  const categoryId = '200000000000000004'
+  const unknownKindId = '200000000000000005'
+  const threadId = '200000000000000006'
+
+  async function clientInTheConfiguredServer(answers: {
+    channels: () => unknown[]
+    threads: () => unknown[]
+  }) {
+    const client = new Client({ intents: [] })
+
+    vi.spyOn(client.rest, 'get').mockImplementation(async (route) => {
+      if (route === Routes.guild(configuredGuildId)) {
+        return { id: configuredGuildId, name: 'The configured server' }
+      }
+      if (route === Routes.guildChannels(configuredGuildId)) {
+        return answers.channels()
+      }
+      if (route === Routes.guildActiveThreads(configuredGuildId)) {
+        return { has_more: false, members: [], threads: answers.threads() }
+      }
+
+      throw new Error(`Nothing answers ${route}`)
+    })
+
+    await client.guilds.fetch(configuredGuildId)
+
+    return client
+  }
+
+  function listed(
+    id: string,
+    type: ChannelType,
+    lastMessageId?: string | null
+  ) {
+    return {
+      guild_id: configuredGuildId,
+      id,
+      last_message_id: lastMessageId,
+      name: `channel-${id}`,
+      parent_id: type === ChannelType.PublicThread ? textChannelId : null,
+      permission_overwrites: [],
+      position: 0,
+      type,
+    }
+  }
+
+  it('reads the last message of every channel and active thread, and none for what holds no messages of its own', async () => {
+    const client = await clientInTheConfiguredServer({
+      channels: () => [
+        listed(textChannelId, ChannelType.GuildText, '300000000000000001'),
+        listed(emptyChannelId, ChannelType.GuildVoice, null),
+        listed(forumId, ChannelType.GuildForum, threadId),
+        listed(categoryId, ChannelType.GuildCategory),
+      ],
+      threads: () => [
+        listed(threadId, ChannelType.PublicThread, '300000000000000003'),
+      ],
+    })
+
+    expect(await makeLastMessageIdsFetcher(client)()).toEqual([
+      {
+        discordChannelId: textChannelId,
+        lastDiscordMessageId: '300000000000000001',
+      },
+      { discordChannelId: emptyChannelId, lastDiscordMessageId: null },
+      { discordChannelId: forumId, lastDiscordMessageId: null },
+      { discordChannelId: categoryId, lastDiscordMessageId: null },
+      {
+        discordChannelId: threadId,
+        lastDiscordMessageId: '300000000000000003',
+      },
+    ])
+  })
+
+  it('leaves out a channel of a kind discord.js does not know and still answers for the rest', async () => {
+    const client = await clientInTheConfiguredServer({
+      channels: () => [
+        listed(unknownKindId, 20 as ChannelType, '300000000000000002'),
+        listed(textChannelId, ChannelType.GuildText, '300000000000000001'),
+      ],
+      threads: () => [],
+    })
+
+    expect(await makeLastMessageIdsFetcher(client)()).toEqual([
+      {
+        discordChannelId: textChannelId,
+        lastDiscordMessageId: '300000000000000001',
+      },
+    ])
+  })
+
+  it('asks Discord again every time instead of trusting what the client remembers', async () => {
+    let lastMessageId = '300000000000000001'
+    const client = await clientInTheConfiguredServer({
+      channels: () => [
+        listed(textChannelId, ChannelType.GuildText, lastMessageId),
+      ],
+      threads: () => [
+        listed(threadId, ChannelType.PublicThread, lastMessageId),
+      ],
+    })
+    const fetchLastMessageIds = makeLastMessageIdsFetcher(client)
+
+    await fetchLastMessageIds()
+    lastMessageId = '300000000000000009'
+
+    expect(await fetchLastMessageIds()).toEqual([
+      { discordChannelId: textChannelId, lastDiscordMessageId: lastMessageId },
+      { discordChannelId: threadId, lastDiscordMessageId: lastMessageId },
+    ])
+  })
+
+  it('answers nothing at all when Discord refuses either half of the listing', async () => {
+    const refuse = () => {
+      throw new Error('Discord answered 500')
+    }
+
+    for (const answers of [
+      { channels: refuse, threads: () => [] },
+      { channels: () => [], threads: refuse },
+    ]) {
+      const client = await clientInTheConfiguredServer(answers)
+
+      await expect(makeLastMessageIdsFetcher(client)()).rejects.toThrow(
+        'Discord answered 500'
+      )
+    }
+  })
+
+  it('refuses to answer for a server the bot is not in', async () => {
+    await expect(
+      makeLastMessageIdsFetcher(new Client({ intents: [] }))()
+    ).rejects.toThrow('The bot is not in the configured server')
   })
 })
 

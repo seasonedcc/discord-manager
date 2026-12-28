@@ -27,6 +27,13 @@ type FetchChannelHistory = (request: {
   limit: number
 }) => Promise<BackfilledMessage[]>
 
+type ChannelLastMessageId = {
+  discordChannelId: string
+  lastDiscordMessageId: string | null
+}
+
+type FetchLastMessageIds = () => Promise<ChannelLastMessageId[]>
+
 type GatewayActivity = 'never' | 'quiet' | 'receiving'
 
 type IngestionSkipReason =
@@ -100,7 +107,9 @@ export {
 }
 export type {
   BackfilledMessage,
+  ChannelLastMessageId,
   FetchChannelHistory,
+  FetchLastMessageIds,
   GatewayActivity,
   IngestionSkipReason,
 }

@@ -13,8 +13,6 @@ import {
 } from '~/business/bookmarks.server'
 import type { FetchChannelHistory } from '~/business/ingestion.common'
 import {
-  listBackfillableChannels,
-  type listBackfillableChannelsSchema,
   recordChannelArchiving,
   type recordChannelArchivingSchema,
   recordChannelSnapshot,
@@ -25,6 +23,8 @@ import {
   type recordGatewayIdentificationSchema,
   recordIncomingMessage,
   type recordIncomingMessageSchema,
+  runBackfillSweep,
+  type runBackfillSweepSchema,
   runChannelBackfill,
   type runChannelBackfillSchema,
 } from '~/business/ingestion.server'
@@ -453,15 +453,17 @@ await fromSuccess(recordChannelArchiving)(
 
 const discordHasNothingNewerThanTheStore: FetchChannelHistory = async () => []
 
-const backfillableChannels = await fromSuccess(listBackfillableChannels)(
-  {} satisfies z.input<typeof listBackfillableChannelsSchema>,
+const firstSweep = await fromSuccess(runBackfillSweep)(
+  {
+    fetchLastMessageIds: async () => [],
+  } satisfies z.input<typeof runBackfillSweepSchema>,
   context
 )
 
-for (const channel of backfillableChannels) {
+for (const channelId of firstSweep.channelIds) {
   await fromSuccess(runChannelBackfill)(
     {
-      channelId: channel.id,
+      channelId,
       fetchChannelHistory: discordHasNothingNewerThanTheStore,
     } satisfies z.input<typeof runChannelBackfillSchema>,
     context
@@ -523,5 +525,5 @@ await fromSuccess(
 await db().destroy()
 
 console.log(
-  `Seeded a development server: two channels, an archived thread, ten messages — one of them an alert that says everything in an embed and carries a screenshot — one mention of you that you answered with a 👍 rather than words, one reply that pinged you without naming you and one whose sender switched the ping off, both saying which message they answer, one post from your own bot that two people answered — a reply that pinged it and a question that named it, both waiting in mentions_list alongside your own — reactions on two messages including a custom one and one a teammate took back, two bookmarks — one captured with the 🔖 reaction that still shows on the message and still sitting in Inbox, one filed under Answer later — one send Discord refused, one live fetch of that alert already recorded, and a finished history backfill on every channel, so ingestion_status reads as a bot that is connected and caught up. Start the MCP server with pnpm run mcp, ask your assistant to catch up on #engineering, and read messages_send_status for request ${refusedSend.send.requestId} to see the guarded retry it offers. Leave messages_fetch, roles_list and channels_access out of the tour: they go to Discord live, so they only answer against a real server with real credentials.`
+  `Seeded a development server: two channels, an archived thread, ten messages — one of them an alert that says everything in an embed and carries a screenshot — one mention of you that you answered with a 👍 rather than words, one reply that pinged you without naming you and one whose sender switched the ping off, both saying which message they answer, one post from your own bot that two people answered — a reply that pinged it and a question that named it, both waiting in mentions_list alongside your own — reactions on two messages including a custom one and one a teammate took back, two bookmarks — one captured with the 🔖 reaction that still shows on the message and still sitting in Inbox, one filed under Answer later — one send Discord refused, one live fetch of that alert already recorded, and a finished check for missed messages with a history backfill on every channel, so ingestion_status reads as a bot that is connected and caught up. Start the MCP server with pnpm run mcp, ask your assistant to catch up on #engineering, and read messages_send_status for request ${refusedSend.send.requestId} to see the guarded retry it offers. Leave messages_fetch, roles_list and channels_access out of the tour: they go to Discord live, so they only answer against a real server with real credentials.`
 )

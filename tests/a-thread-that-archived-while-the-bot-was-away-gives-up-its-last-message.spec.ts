@@ -35,12 +35,10 @@ test('a thread that archived while the bot was away gives up its last message', 
   assert.equal(rescued[0].content, archiving.saidWhileTheBotWasAway.content)
 
   assert.ok(
-    archiving.finalSweep.backfillableChannelIds.includes(
-      archiving.hotfixThread.id
-    )
+    archiving.finalSweep.sweptChannelIds.includes(archiving.hotfixThread.id)
   )
   assert.equal(
-    archiving.laterReconnect.backfillableChannelIds.filter(
+    archiving.laterReconnect.sweptChannelIds.filter(
       (channelId) => channelId === archiving.hotfixThread.id
     ).length,
     0
