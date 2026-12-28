@@ -35,7 +35,7 @@ const backfillStatusCopy = {
   },
   nothingReadable: {
     summary:
-      'The last time the bot tried, Discord did not let it read any channel or thread that is still active, so no history is arriving and new messages may be missing too. Whatever was saved before is still in the store.',
+      'The last time the bot tried, Discord did not let it read a single channel or thread, so no history is arriving and new messages may be missing too. Whatever was saved before is still in the store.',
     nextAction:
       'Ask a server admin to give the bot View Channel and Read Message History in the channels you want it to read, and to add it to any that is a private thread. The ingest daemon tries every active channel again the next time it connects, so restart it with pnpm run ingest to try at once. An archived thread is active again once somebody posts in it.',
   },

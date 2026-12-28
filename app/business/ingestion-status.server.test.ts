@@ -728,77 +728,24 @@ describe('readIngestionStatus', () => {
     })
   })
 
-  it.each([
-    { beside: 'nothing else', visitArchivedThread: undefined },
-    {
-      beside: 'an archived thread that finished',
-      visitArchivedThread: async (channelId: string) => {
-        await completeBackfillRun((await startBackfillRun(channelId)).id)
-      },
-    },
-    {
-      beside: 'an archived thread whose reactions it could not read',
-      visitArchivedThread: async (channelId: string) => {
-        const run = await startBackfillRun(channelId)
-
-        await leaveReactionsUnread(run.id, channelId)
-        await completeBackfillRun(run.id)
-      },
-    },
-  ])(
-    'says the bot can read nothing when every active channel is unavailable, beside $beside',
-    async ({ visitArchivedThread }) => {
-      const guild = await createGuild()
-
-      for (const name of ['announcements', 'engineering']) {
-        const channel = await createChannel({ guildId: guild.id, name })
-
-        await refuseBackfillRun((await startBackfillRun(channel.id)).id)
-      }
-
-      if (visitArchivedThread) {
-        const thread = await createChannel({
-          archived: true,
-          guildId: guild.id,
-          isThread: 1,
-        })
-
-        await visitArchivedThread(thread.id)
-      }
-
-      const { ingestion } = await fromSuccess(readIngestionStatus)(
-        {},
-        await ownerContext({ guildId: guild.id })
-      )
-
-      expect(ingestion.backfill).toMatchObject({
-        status: 'nothingReadable',
-        channels: { failed: 0, unavailable: 2 },
-        failedChannelNames: [],
-        ...backfillStatusCopy.nothingReadable,
-      })
-      expect(ingestion.backfill.unavailableChannelNames.sort()).toEqual([
-        'announcements',
-        'engineering',
-      ])
-    }
-  )
-
-  it('says the bot can read nothing when all it knows is archived and one thread is unavailable', async () => {
+  it('says the bot can read nothing when Discord refused every channel and thread', async () => {
     const guild = await createGuild()
-    const finished = await createChannel({
-      archived: true,
+    const engineering = await createChannel({
       guildId: guild.id,
-      isThread: 1,
+      name: 'engineering',
     })
-    const hidden = await createChannel({
+    const thread = await createChannel({
       archived: true,
       guildId: guild.id,
       isThread: 1,
+      name: 'release-day',
     })
 
-    await completeBackfillRun((await startBackfillRun(finished.id)).id)
-    await refuseBackfillRun((await startBackfillRun(hidden.id)).id)
+    await completeBackfillRun(
+      (await startBackfillRun(engineering.id, minutesAgo(1))).id
+    )
+    await refuseBackfillRun((await startBackfillRun(engineering.id)).id)
+    await refuseBackfillRun((await startBackfillRun(thread.id)).id)
 
     const { ingestion } = await fromSuccess(readIngestionStatus)(
       {},
@@ -807,32 +754,38 @@ describe('readIngestionStatus', () => {
 
     expect(ingestion.backfill).toMatchObject({
       status: 'nothingReadable',
-      channels: { completed: 1, unavailable: 1 },
+      channels: { completed: 0, failed: 0, unavailable: 2 },
+      failedChannelNames: [],
+      ...backfillStatusCopy.nothingReadable,
     })
+    expect(ingestion.backfill.unavailableChannelNames.sort()).toEqual([
+      'engineering',
+      'release-day',
+    ])
   })
 
-  it('counts a thread that came back from the archive among the channels the bot can read', async () => {
+  it('reads as unavailable when all the bot could read is an archived thread', async () => {
     const guild = await createGuild()
-    const revived = await createChannel({
+    const hidden = await createChannel({ guildId: guild.id })
+    const thread = await createChannel({
       archived: true,
       guildId: guild.id,
       isThread: 1,
     })
-    const hidden = await createChannel({ guildId: guild.id })
 
-    await db()
-      .insertInto('channelUnarchivings')
-      .values({ channelId: revived.id, id: newId() })
-      .execute()
-    await completeBackfillRun((await startBackfillRun(revived.id)).id)
     await refuseBackfillRun((await startBackfillRun(hidden.id)).id)
+    await completeBackfillRun((await startBackfillRun(thread.id)).id)
 
     const { ingestion } = await fromSuccess(readIngestionStatus)(
       {},
       await ownerContext({ guildId: guild.id })
     )
 
-    expect(ingestion.backfill.status).toBe('unavailable')
+    expect(ingestion.backfill).toMatchObject({
+      status: 'unavailable',
+      channels: { completed: 1, unavailable: 1 },
+      ...backfillStatusCopy.unavailable,
+    })
   })
 
   it.each([

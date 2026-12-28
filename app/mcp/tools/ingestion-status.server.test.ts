@@ -62,7 +62,7 @@ describe('ingestion_status', () => {
     )
   })
 
-  it('says so when Discord lets the bot read no active channel', async () => {
+  it('says so when Discord lets the bot read nothing', async () => {
     const guild = await createGuild()
     const channel = await createChannel({
       guildId: guild.id,

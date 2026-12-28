@@ -79,35 +79,6 @@ function latestChannelDetailsOf(eb: ExpressionBuilder<DB, 'channels'>) {
     .limit(1)
 }
 
-function latestArchivedStateOf(eb: ExpressionBuilder<DB, 'channels'>) {
-  return eb
-    .selectFrom(
-      eb
-        .selectFrom('channelArchivings')
-        .select([
-          sql<number>`1`.as('archived'),
-          'channelArchivings.createdAt',
-          'channelArchivings.id',
-        ])
-        .whereRef('channelArchivings.channelId', '=', 'channels.id')
-        .unionAll(
-          eb
-            .selectFrom('channelUnarchivings')
-            .select([
-              sql<number>`0`.as('archived'),
-              'channelUnarchivings.createdAt',
-              'channelUnarchivings.id',
-            ])
-            .whereRef('channelUnarchivings.channelId', '=', 'channels.id')
-        )
-        .orderBy('createdAt', 'desc')
-        .orderBy('id', 'desc')
-        .limit(1)
-        .as('latestArchivedEvents')
-    )
-    .select('latestArchivedEvents.archived')
-}
-
 function newestRunOf(eb: ExpressionBuilder<DB, 'channels'>) {
   return eb
     .selectFrom('backfillRuns')
@@ -169,9 +140,6 @@ function channelBackfillStates(guildId: string) {
       return [
         'latestChannelDetails.name',
         'newestRuns.createdAt as startedAt',
-        eb.fn
-          .coalesce(latestArchivedStateOf(eb), sql<number>`0`)
-          .as('archived'),
         eb.fn
           .coalesce(
             newestRunProgress.select((progress) =>
@@ -311,11 +279,9 @@ function channelBackfillStates(guildId: string) {
 }
 
 function worstChannelState({
-  canReadAnActiveChannel,
   channels,
   neverRanChannelCount,
 }: {
-  canReadAnActiveChannel: boolean
   channels: {
     completed: number
     failed: number
@@ -329,11 +295,10 @@ function worstChannelState({
   if (channels.failed > 0) return 'failed'
   if (channels.stalled > 0) return 'stalled'
   if (channels.running > 0 || neverRanChannelCount > 0) return 'running'
-  if (channels.unavailable > 0 && !canReadAnActiveChannel) {
-    return 'nothingReadable'
-  }
   if (channels.reactionsUnread > 0) return 'reactionsUnread'
-  if (channels.unavailable > 0) return 'unavailable'
+  if (channels.unavailable > 0) {
+    return channels.completed > 0 ? 'unavailable' : 'nothingReadable'
+  }
   if (channels.completed > 0) return 'completed'
 
   return 'never'
@@ -367,15 +332,7 @@ const readIngestionStatus = applySchema(
     unavailable: channelsIn('unavailable').length,
   }
   const neverRanChannelCount = channelsIn('neverRan').length
-  const canReadAnActiveChannel = [
-    ...channelsIn('completed'),
-    ...channelsIn('reactionsUnread'),
-  ].some(({ archived }) => archived === 0)
-  const status = worstChannelState({
-    canReadAnActiveChannel,
-    channels,
-    neverRanChannelCount,
-  })
+  const status = worstChannelState({ channels, neverRanChannelCount })
 
   return {
     ingestion: {
