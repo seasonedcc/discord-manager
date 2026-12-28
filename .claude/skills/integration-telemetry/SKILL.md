@@ -16,7 +16,7 @@ Each family has its own tables:
 - `thread_creation_requests` / `thread_creations` / `thread_creation_failures` / `thread_creation_skips` — threads opened through MCP
 - `permission_fetch_requests` / `permission_fetch_retrievals` / `permission_fetch_failures` — roles, channels and overwrites read live to answer who can do what
 - `backfill_sweeps` / `backfill_sweep_completions` / `backfill_sweep_queued_channels` / `backfill_sweep_failures` — asking Discord for every channel's last message to decide which channels a reconnect must backfill
-- `backfill_runs` / `backfill_run_progress` / `backfill_run_advances` / `backfill_run_completions` / `backfill_run_failures` / `backfill_run_unread_reactions` — the REST history backfill of one channel
+- `backfill_runs` / `backfill_run_progress` / `backfill_run_advances` / `backfill_run_completions` / `backfill_run_failures` / `backfill_run_refusals` / `backfill_run_unread_reactions` — the REST history backfill of one channel
 - `gateway_connections` / `gateway_heartbeats` / `gateway_disconnections` — the daemon's link to Discord
 
 ## Each operation owns its own tables

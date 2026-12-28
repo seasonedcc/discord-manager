@@ -399,9 +399,11 @@ skip-reason enum; no shared framework, no shared enums:
 - `message_send_requests` / `...reply_targets` / `...retries` / `...deliveries` /
   `...failures` (with a `kind` of `rejected` or `unreachable`) / `...skips` — MCP sends.
 - `backfill_runs` / `backfill_run_progress` / `backfill_run_advances` /
-  `...completions` / `...failures` / `...unread_reactions` — REST history backfills. An
-  advance names the last message of a page and is written in the transaction that stores
-  the page, so a later run can resume from it. Each channel's newest run gives a state,
+  `...completions` / `...failures` / `...refusals` / `...unread_reactions` — REST history
+  backfills. An advance names the last message of a page and is written in the transaction
+  that stores the page, so a later run can resume from it. A refusal sits beside the failure
+  of a run Discord answered with "this history cannot be read", and tells the sweep and the
+  scheduler that asking again changes nothing. Each channel's newest run gives a state,
   and the reading rolls those states up worst-first into counts, the names of the channels
   whose newest run failed, the names of those with messages Discord would not list the
   reactors of, and how many channels no run has ever visited. A run that
@@ -753,8 +755,8 @@ fresh — and leaves a channel alone only when all of these hold:
 - neither the listed last message id nor the newest message stored is newer than the
   channel's cursor, compared as numbers because snowflakes differ in length.
 
-Everything else gets a run: a channel never backfilled, one whose newest run failed or left
-no outcome, one that is behind, one that heard a live message after an interruption, and one
+Everything else gets a run: a channel never backfilled, one whose newest run failed, was
+refused or left no outcome, one that is behind, one that heard a live message after an interruption, and one
 the listing does not mention. Leaving a channel alone
 therefore never hides a state `ingestion_status` reports: a failed channel gets a real run,
 and that run is what clears it.
@@ -795,16 +797,32 @@ bot ever saw. `channel_archivings` / `channel_unarchivings` carry that signal:
   It runs before the sweep is enqueued. A failed fetch degrades to the old behavior — the
   connection is still recorded, the sweep still runs, and nothing is marked archived.
 - `listBackfillableChannels` leaves a channel out only when its latest archived-pair event is
-  an archiving **and** a run that started after that archiving completed. The sweep chooses
-  among the channels that rule keeps.
+  an archiving **and** a run that started after that archiving completed or was refused. The
+  sweep chooses among the channels that rule keeps.
 
 A thread that archives — whether observed live or discovered by reconciliation after downtime
 — is therefore swept until one more backfill completes. That final run collects the messages
 posted just before the thread went quiet, and then the thread drops out of every later sweep.
 A final run that failed, stopped at the page limit or never ended does not count: the listing
 holds only active threads, so an archived one is missing from it and the next sweep queues it
-again. The cost is that an archived thread Discord refuses to read is retried on every
-reconnect, like any other channel.
+again.
+
+A refusal ends it too. A thread deleted while the bot was away is recorded as archived, never
+as removed, and a thread in a channel the bot lost cannot be read either; without this rule
+each would be retried on every reconnect forever.
+
+- **What counts as a refusal.** Unknown Channel (10003), Missing Access (50001) and Missing
+  Permissions (50013), on the channel or on its messages. `makeChannelHistoryFetcher` turns
+  those three into a `ChannelHistoryRefusedError`; anything else, a 500 or a timeout included,
+  stays a failure the scheduler retries.
+- **A refused run is recorded and not retried.** It writes its failure row and a
+  `backfill_run_refusals` row together, so `ingestion_status` still names the channel. A
+  channel that is not archived stays in the sweep and gets one attempt per reconnect.
+- **A refusal settles nothing.** The cursor counts completed runs only, so a thread revived
+  with access restored gets everything it missed.
+- **What this costs.** Messages missed in an archived thread the bot could not read stay
+  missing until somebody posts in it again, even when access returns first. Until then the
+  thread reads `failed`, and one that was deleted reads `failed` for good.
 
 A revived thread re-enters the sweep and its gap is filled, even when a live message reached
 it while the sweeps were still leaving it out. A thread that was never archived is always a

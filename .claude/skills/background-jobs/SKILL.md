@@ -54,22 +54,20 @@ An **unregistered `makeCronJob` never ticks**. Its timer is created from the arr
 
 The drain loop retries thrown errors and nothing else. A job that catches, records, and returns has told the scheduler the work succeeded: no retry, and a request that will read as pending until its silence window turns that into a lie (load `integration-telemetry` for the reading side).
 
-`runChannelBackfill` in `app/business/ingestion.server.ts` is the shape:
+The exception is an error no retry can help, which records its outcome and returns. `runChannelBackfill` in `app/business/ingestion.server.ts` does both — a history Discord refuses is recorded as a failure and a refusal, and anything else is re-thrown:
 
 ```typescript
 try {
   // fetch pages, store them, record progress
 } catch (error) {
-  await db()
-    .insertInto('backfillRunFailures')
-    .values({
-      backfillRunId: run.id,
-      errorMessage: error instanceof Error ? error.message : String(error),
-      id: newId(),
-    })
-    .execute()
+  const wasRefused = error instanceof ChannelHistoryRefusedError
 
-  throw error
+  // in one transaction: the backfillRunFailures row, and the
+  // backfillRunRefusals row when it was refused
+
+  if (!wasRefused) throw error
+
+  return { backfillRunId: run.id, outcome: 'refused' as const /* … */ }
 }
 ```
 
