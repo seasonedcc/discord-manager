@@ -33,6 +33,14 @@ async function startBackfillRun(
     .executeTakeFirstOrThrow()
 }
 
+async function recordBackfillSweep(createdAt: string) {
+  return await db()
+    .insertInto('backfillSweeps')
+    .values({ id: newId(), createdAt })
+    .returning('id')
+    .executeTakeFirstOrThrow()
+}
+
 describe('readGatewayActivity', () => {
   it('refuses a context that cannot read messages', async () => {
     const result = await readGatewayActivity(
@@ -181,6 +189,7 @@ describe('readIngestionStatus', () => {
       reactionsUnreadChannelNames: [],
       fetchedMessageCount: 250,
       storedMessageCount: 90,
+      lastCheckedAt: null,
       lastRunStartedAt: run.createdAt,
       ...backfillStatusCopy.completed,
     })
@@ -557,6 +566,7 @@ describe('readIngestionStatus', () => {
       status: 'completed',
       channels: { completed: 1, failed: 0, running: 0, stalled: 0 },
       fetchedMessageCount: 8,
+      lastCheckedAt: null,
       lastRunStartedAt: latest.createdAt,
     })
   })
@@ -596,6 +606,7 @@ describe('readIngestionStatus', () => {
       reactionsUnreadChannelNames: [],
       fetchedMessageCount: 0,
       storedMessageCount: 0,
+      lastCheckedAt: null,
       lastRunStartedAt: null,
       ...backfillStatusCopy.never,
     })
@@ -677,5 +688,56 @@ describe('readIngestionStatus', () => {
     )
 
     expect(ingestion.backfill.failedChannelNames).toEqual(['renamed last'])
+  })
+
+  it('reads the newest check Discord answered, whatever became of the checks after it', async () => {
+    const guild = await createGuild()
+    const context = await ownerContext({ guildId: guild.id })
+    const refusal = 'raw vendor text about a refused listing'
+    const readStatus = async () => {
+      const { ingestion } = await fromSuccess(readIngestionStatus)({}, context)
+
+      return ingestion
+    }
+
+    expect((await readStatus()).backfill.lastCheckedAt).toBeNull()
+
+    const refused = await recordBackfillSweep('2099-05-03T00:00:00.000Z')
+
+    await db()
+      .insertInto('backfillSweepFailures')
+      .values({
+        backfillSweepId: refused.id,
+        createdAt: '2099-05-03T00:00:01.000Z',
+        errorMessage: refusal,
+        id: newId(),
+      })
+      .execute()
+
+    expect((await readStatus()).backfill.lastCheckedAt).toBeNull()
+
+    for (const answeredAt of [
+      '2099-05-02T00:00:00.000Z',
+      '2099-05-01T00:00:00.000Z',
+    ]) {
+      const answered = await recordBackfillSweep(answeredAt)
+
+      await db()
+        .insertInto('backfillSweepCompletions')
+        .values({
+          backfillSweepId: answered.id,
+          checkedChannelCount: 3,
+          createdAt: answeredAt,
+          id: newId(),
+          queuedChannelCount: 0,
+        })
+        .execute()
+    }
+
+    const ingestion = await readStatus()
+
+    expect(ingestion.backfill.lastCheckedAt).toBe('2099-05-02T00:00:00.000Z')
+    expect(ingestion.backfill.lastRunStartedAt).toBeNull()
+    expect(JSON.stringify(ingestion)).not.toContain(refusal)
   })
 })
