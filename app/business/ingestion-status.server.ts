@@ -183,6 +183,19 @@ function channelBackfillStates(guildId: string) {
           .when(
             eb.exists(
               eb
+                .selectFrom('backfillRunRefusals')
+                .select('backfillRunRefusals.id')
+                .whereRef(
+                  'backfillRunRefusals.backfillRunId',
+                  '=',
+                  'newestRuns.id'
+                )
+            )
+          )
+          .then('unavailable')
+          .when(
+            eb.exists(
+              eb
                 .selectFrom('backfillRunFailures')
                 .select('backfillRunFailures.id')
                 .whereRef(
@@ -273,6 +286,7 @@ function worstChannelState({
     reactionsUnread: number
     running: number
     stalled: number
+    unavailable: number
   }
   neverRanChannelCount: number
 }): BackfillStatus {
@@ -280,6 +294,7 @@ function worstChannelState({
   if (channels.stalled > 0) return 'stalled'
   if (channels.running > 0 || neverRanChannelCount > 0) return 'running'
   if (channels.reactionsUnread > 0) return 'reactionsUnread'
+  if (channels.unavailable > 0) return 'unavailable'
   if (channels.completed > 0) return 'completed'
 
   return 'never'
@@ -310,6 +325,7 @@ const readIngestionStatus = applySchema(
     reactionsUnread: channelsIn('reactionsUnread').length,
     running: channelsIn('running').length,
     stalled: channelsIn('stalled').length,
+    unavailable: channelsIn('unavailable').length,
   }
   const neverRanChannelCount = channelsIn('neverRan').length
   const status = worstChannelState({ channels, neverRanChannelCount })
@@ -324,6 +340,9 @@ const readIngestionStatus = applySchema(
         neverRanChannelCount,
         failedChannelNames: channelsIn('failed').map(({ name }) => name),
         reactionsUnreadChannelNames: channelsIn('reactionsUnread').map(
+          ({ name }) => name
+        ),
+        unavailableChannelNames: channelsIn('unavailable').map(
           ({ name }) => name
         ),
         fetchedMessageCount: states.reduce(

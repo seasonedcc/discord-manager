@@ -126,6 +126,7 @@ describe('readIngestionStatus', () => {
           latestChannelDetailsStep,
           'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=?)',
           'SEARCH backfill_run_progress USING INDEX backfill_run_progress_run_id_created_at_index (backfill_run_id=?)',
+          'SEARCH backfill_run_refusals USING INDEX backfill_run_refusals_run_id_created_at_index (backfill_run_id=?)',
           'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=? AND (created_at,id)>(?,?))',
           'SEARCH backfill_run_unread_reactions USING INDEX backfill_run_unread_reactions_run_id_created_at_index (backfill_run_id=?)',
         ],
@@ -301,7 +302,7 @@ describe('recordChannelSnapshot', () => {
 })
 
 describe('listBackfillableChannels', () => {
-  it('looks up each channel’s latest archived state and latest archiving', async () => {
+  it('looks up each channel’s latest archived state, latest archiving and newest backfill run', async () => {
     await expectEveryPlan(
       () => fromSuccess(listBackfillableChannels)({}, busyGuild.context),
       {
@@ -309,7 +310,8 @@ describe('listBackfillableChannels', () => {
         scanning: ['guilds'],
         reaches: [
           ...latestArchivedStateSteps,
-          'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=? AND created_at>?)',
+          'SEARCH backfill_runs USING INDEX sqlite_autoindex_backfill_runs_1 (id=?)',
+          'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=?)',
           'SEARCH backfill_run_completions USING INDEX backfill_run_completions_run_id_created_at_index (backfill_run_id=?)',
           'SEARCH backfill_run_refusals USING INDEX backfill_run_refusals_run_id_created_at_index (backfill_run_id=?)',
         ],
@@ -319,7 +321,7 @@ describe('listBackfillableChannels', () => {
 })
 
 describe('listRefusedArchivedThreads', () => {
-  it('looks up each channel’s latest archived state and the runs since its latest archiving', async () => {
+  it('looks up each channel’s latest archived state, latest archiving and newest backfill run', async () => {
     await expectEveryPlan(
       () => fromSuccess(listRefusedArchivedThreads)({}, busyGuild.context),
       {
@@ -327,8 +329,8 @@ describe('listRefusedArchivedThreads', () => {
         scanning: ['guilds'],
         reaches: [
           ...latestArchivedStateSteps,
-          'SEARCH backfill_runs EXISTS USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=? AND created_at>?)',
-          'SEARCH backfill_run_completions USING INDEX backfill_run_completions_run_id_created_at_index (backfill_run_id=?)',
+          'SEARCH backfill_runs EXISTS USING INDEX sqlite_autoindex_backfill_runs_1 (id=?)',
+          'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=?)',
           'SEARCH backfill_run_refusals USING INDEX backfill_run_refusals_run_id_created_at_index (backfill_run_id=?)',
         ],
       }

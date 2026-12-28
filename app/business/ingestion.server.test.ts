@@ -3762,10 +3762,6 @@ describe('listRefusedArchivedThreads', () => {
   it.each([
     { answers: [refuseTheHistory], runs: 'was refused' },
     {
-      answers: [refuseTheHistory, failToAnswer],
-      runs: 'was refused and then failed in a run already waiting',
-    },
-    {
       answers: [complete, refuseTheHistory],
       runs: 'completed and then was refused in a run already waiting',
     },
@@ -3783,6 +3779,10 @@ describe('listRefusedArchivedThreads', () => {
   it.each([
     { answers: [complete], runs: 'completed' },
     { answers: [failToAnswer], runs: 'failed' },
+    {
+      answers: [refuseTheHistory, failToAnswer],
+      runs: 'was refused and then failed in a run already waiting',
+    },
     {
       answers: [refuseTheHistory, complete],
       runs: 'was refused and then completed in a run already waiting',
@@ -4355,10 +4355,6 @@ describe('runBackfillSweep', () => {
       answers: [failToAnswer, refuseTheHistory],
       ending: 'failed and then was refused',
     },
-    {
-      answers: [refuseTheHistory, failToAnswer],
-      ending: 'was refused and then failed in a run already waiting',
-    },
   ])(
     'leaves an archived thread alone once its final backfill $ending',
     async ({ answers }) => {
@@ -4380,6 +4376,25 @@ describe('runBackfillSweep', () => {
       }
 
       await connectGateway(context)
+
+      expect((await sweep(context, [])).channelIds).toEqual([])
+    }
+  )
+
+  it.each([
+    { answer: refuseTheHistory, ending: 'was refused' },
+    { answer: discordHolding([]).fetchChannelHistory, ending: 'completed' },
+  ])(
+    'goes back to an archived thread whose final backfill $ending when a run already waiting then failed',
+    async ({ answer }) => {
+      const { context, thread } = await createThreadArchivedBefore([
+        answer,
+        failToAnswer,
+      ])
+
+      expect((await sweep(context, [])).channelIds).toEqual([thread.id])
+
+      await answerBackfills(thread, context, [answer])
 
       expect((await sweep(context, [])).channelIds).toEqual([])
     }
@@ -4809,7 +4824,7 @@ describe('runBackfillSweep', () => {
       {
         channelId: failed.id,
         fetchChannelHistory: async () => {
-          throw new Error('Missing Access')
+          throw new Error('Discord answered 500')
         },
       },
       context
@@ -4845,7 +4860,7 @@ describe('runBackfillSweep', () => {
       {
         channelId: channel.id,
         fetchChannelHistory: async () => {
-          throw new Error('Missing Access')
+          throw new Error('Discord answered 500')
         },
       },
       context
@@ -5056,19 +5071,19 @@ describe('backfillChannel', () => {
       const { ingestion } = await fromSuccess(readIngestionStatus)({}, context)
 
       return {
-        failed: ingestion.backfill.failedChannelNames.includes(name),
         requestCount: requests.length,
+        unavailable: ingestion.backfill.unavailableChannelNames.includes(name),
       }
     }
 
-    expect(await reconnect()).toEqual({ failed: true, requestCount: 1 })
-    expect(await reconnect()).toEqual({ failed: true, requestCount: 1 })
+    expect(await reconnect()).toEqual({ requestCount: 1, unavailable: true })
+    expect(await reconnect()).toEqual({ requestCount: 1, unavailable: true })
 
     refusing = false
 
-    expect(await reconnect()).toEqual({ failed: false, requestCount: 1 })
+    expect(await reconnect()).toEqual({ requestCount: 1, unavailable: false })
     expect(await storedMessageIdsOf(channel)).toEqual(idsOf([missed]))
-    expect(await reconnect()).toEqual({ failed: false, requestCount: 0 })
+    expect(await reconnect()).toEqual({ requestCount: 0, unavailable: false })
   })
 })
 

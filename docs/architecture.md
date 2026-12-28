@@ -403,15 +403,16 @@ skip-reason enum; no shared framework, no shared enums:
   `...completions` / `...failures` / `...refusals` / `...unread_reactions` — REST history
   backfills. An advance names the last message of a page and is written in the transaction
   that stores the page, so a later run can resume from it. A refusal sits beside the failure
-  of a run Discord answered with "this history cannot be read", and tells the sweep and the
-  scheduler that asking again changes nothing. Each channel's newest run gives a state,
-  and the reading rolls those states up worst-first into counts, the names of the channels
-  whose newest run failed, the names of those with messages Discord would not list the
-  reactors of, and how many channels no run has ever visited. A run that
-  stopped at the page limit records a failure that says so, and its channel still reads
-  `running`: the rest of its history is already queued, and the owner has nothing to fix. A
-  channel the sweep leaves alone gets no new run, so its fetched and stored counts and its
-  unread reactions stand until its next real one.
+  of a run Discord answered with "this history cannot be read". It tells the sweep and the
+  scheduler that asking again changes nothing, and the reading that the channel is
+  `unavailable` rather than `failed`. Each channel's newest run gives a state, and the
+  reading rolls those states up worst-first into counts, the names of the channels whose
+  newest run failed, the names of those with messages Discord would not list the reactors of,
+  the names of those whose newest run was refused, and how many channels no run has ever
+  visited. A run that stopped at the page limit records a failure that says so, and its
+  channel still reads `running`: the rest of its history is already queued, and the owner has
+  nothing to fix. A channel the sweep leaves alone gets no new run, so its fetched and stored
+  counts and its unread reactions stand until its next real one.
 - `backfill_sweeps` / `backfill_sweep_completions` (with `checked_channel_count` and
   `queued_channel_count`) / `backfill_sweep_queued_channels` / `backfill_sweep_failures` —
   asking Discord for the last message in every channel, once per connection, to decide which
@@ -808,8 +809,10 @@ bot ever saw. `channel_archivings` / `channel_unarchivings` carry that signal:
   It runs before the sweep is enqueued. A failed fetch degrades to the old behavior — the
   connection is still recorded, the sweep still runs, and nothing is marked archived.
 - `listBackfillableChannels` leaves a channel out only when its latest archived-pair event is
-  an archiving **and** a run that started after that archiving completed or was refused. The
-  sweep chooses among the channels that rule keeps.
+  an archiving **and** its newest run started after that archiving and completed or was
+  refused. The sweep chooses among the channels that rule keeps. Only the newest run counts,
+  because that is the one `ingestion_status` reads: two sweeps can leave two runs waiting for
+  one thread, and when the second fails the thread reads `failed`, which promises another try.
 
 A thread that archives — whether observed live or discovered by reconciliation after downtime
 — is therefore swept until one more backfill completes. That final run collects the messages
@@ -826,21 +829,22 @@ rule it would be retried on every reconnect forever.
   those three into a `ChannelHistoryRefusedError`; anything else, a 500 or a timeout included,
   stays a failure the scheduler retries.
 - **A refused run is recorded and not retried.** It writes its failure row and a
-  `backfill_run_refusals` row together, so `ingestion_status` still names the channel. A
-  channel that is not archived stays in the sweep and gets one attempt per reconnect.
+  `backfill_run_refusals` row together, and `ingestion_status` names the channel as
+  `unavailable`. A channel that is not archived stays in the sweep and gets one attempt per
+  reconnect.
 - **A refusal settles nothing.** The cursor counts completed runs only, so a thread revived
   with access restored gets everything it missed.
 - **What this costs.** Messages missed in an archived thread the bot could not read stay
   missing until the first reconnect after somebody posts in it again, even when access returns
-  first. Until then the thread reads `failed`.
+  first. Until then the thread reads `unavailable`.
 
 ### A channel Discord no longer has is removed
 
 Discord announces a deletion only to a bot that is connected. A thread deleted while the
 daemon was down is missing from the active threads, so it is recorded as archived, and its
-final run is refused. Left there it would read `failed` for good, with advice about access
-that cannot work. So a refusal is followed by a question about the channel itself, and the
-answer that it no longer exists is recorded as a `channel_removals` row.
+final run is refused. Left there it would read `unavailable` for good, with advice about
+access that cannot work. So a refusal is followed by a question about the channel itself, and
+the answer that it no longer exists is recorded as a `channel_removals` row.
 
 - **Only Unknown Channel (10003) counts, and only on the channel itself.** A removal cannot
   be taken back, so `makeChannelGoneChecker` asks Discord again, past the discord.js cache.
@@ -1009,6 +1013,14 @@ plain data, and written in the same transaction as the revision they belong to.
   earlier one could not read. The state has its own copy and its own
   `reactionsUnreadChannelNames`, ranked below `running` and above `completed`, and the next
   completed run that reads everything clears it.
+- **A channel Discord does not let the bot read is `unavailable`, not `failed`.** Somebody
+  decided what the bot may see, and the owner may not be the one who can change it, so a
+  warning on every reading would only teach the owner to ignore them. The refusal row is
+  checked before the failure row beside it, and the state has its own copy and its own
+  `unavailableChannelNames`. It ranks below `reactionsUnread` and above `completed`: whatever
+  needs the owner speaks first, and a store that is missing a channel never claims every
+  channel finished. What is left in `failed` is an error the next connection tries again, so
+  that copy promises the retry and names no permission.
 - Embeds cross into the business layer **structured** and are rendered once, on the way in,
   by `renderEmbed` in `app/business/messages.common.ts` — author, title with its link,
   description, each field as `name: value`, image, thumbnail, footer, timestamp, empty

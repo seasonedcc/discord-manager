@@ -10,6 +10,7 @@ import { aWorkdayOfConversation } from './a-workday-of-conversation'
 import { anAlertArrivesAsAnEmbed } from './an-alert-arrives-as-an-embed'
 import { anArchivedThreadIsCutShort } from './an-archived-thread-is-cut-short'
 import { readClock } from './clock'
+import { discordKeepsAChannelFromTheBot } from './discord-keeps-a-channel-from-the-bot'
 import { feed } from './feed'
 import { historyArrivesThroughABackfill } from './history-arrives-through-a-backfill'
 import { theBotPostsAndSomebodyAnswers } from './the-bot-posts-and-somebody-answers'
@@ -41,6 +42,7 @@ async function feedEveryJourney() {
   const { announcements, engineering, lobby, releaseThread } =
     await theTeamServerComesOnline({ bot })
   const { retiredStandup } = await aChannelLeavesTheBotsView()
+  const keptFromTheBot = await discordKeepsAChannelFromTheBot()
   const channels = { announcements, engineering }
   const backfill = await historyArrivesThroughABackfill({
     channels,
@@ -116,6 +118,7 @@ async function feedEveryJourney() {
       ...channels,
       billing: liveAheadOfTheSweep.billing,
       hotfixThread: archiving.hotfixThread,
+      leadership: keptFromTheBot.leadership,
       lobby,
       releaseThread,
       research: longHistory.research,
@@ -127,6 +130,7 @@ async function feedEveryJourney() {
     clock,
     cutShort,
     guild,
+    keptFromTheBot,
     liveAheadOfTheSweep,
     longHistory,
     members,

@@ -55,6 +55,24 @@ function failBackfillRun(backfillRunId: string, errorMessage: string) {
     .execute()
 }
 
+function refuseBackfillRun(
+  backfillRunId: string,
+  errorMessage = 'Missing Access'
+) {
+  return db()
+    .transaction()
+    .execute(async (trx) => {
+      await trx
+        .insertInto('backfillRunFailures')
+        .values({ backfillRunId, errorMessage, id: newId() })
+        .execute()
+      await trx
+        .insertInto('backfillRunRefusals')
+        .values({ backfillRunId, id: newId() })
+        .execute()
+    })
+}
+
 async function leaveReactionsUnread(backfillRunId: string, channelId: string) {
   const message = await createMessage({ channelId })
 
@@ -214,10 +232,12 @@ describe('readIngestionStatus', () => {
         reactionsUnread: 0,
         running: 0,
         stalled: 0,
+        unavailable: 0,
       },
       failedChannelNames: [],
       neverRanChannelCount: 0,
       reactionsUnreadChannelNames: [],
+      unavailableChannelNames: [],
       fetchedMessageCount: 250,
       storedMessageCount: 90,
       lastCheckedAt: null,
@@ -299,7 +319,7 @@ describe('readIngestionStatus', () => {
       .values({
         id: newId(),
         backfillRunId: run.id,
-        errorMessage: 'Missing Access',
+        errorMessage: 'Discord answered 500',
       })
       .execute()
 
@@ -444,7 +464,7 @@ describe('readIngestionStatus', () => {
       .values({
         id: newId(),
         backfillRunId: failedRun.id,
-        errorMessage: 'Missing Access',
+        errorMessage: 'Discord answered 500',
       })
       .execute()
     await db()
@@ -614,7 +634,7 @@ describe('readIngestionStatus', () => {
       .values({
         id: newId(),
         backfillRunId: failedRun.id,
-        errorMessage: 'Missing Access',
+        errorMessage: 'Discord answered 500',
       })
       .execute()
     await db()
@@ -674,6 +694,230 @@ describe('readIngestionStatus', () => {
     expect(JSON.stringify(status)).not.toContain('errorMessage')
   })
 
+  it('names the channels Discord does not let the bot read, apart from the ones that failed', async () => {
+    const guild = await createGuild()
+    const hidden = await createChannel({
+      guildId: guild.id,
+      name: 'leadership',
+    })
+    const finished = await createChannel({ guildId: guild.id })
+    const refusedRun = await startBackfillRun(hidden.id)
+    const completedRun = await startBackfillRun(finished.id)
+
+    await refuseBackfillRun(refusedRun.id)
+    await completeBackfillRun(completedRun.id)
+
+    const { ingestion } = await fromSuccess(readIngestionStatus)(
+      {},
+      await ownerContext({ guildId: guild.id })
+    )
+
+    expect(ingestion.backfill).toMatchObject({
+      status: 'unavailable',
+      channels: {
+        completed: 1,
+        failed: 0,
+        reactionsUnread: 0,
+        running: 0,
+        stalled: 0,
+        unavailable: 1,
+      },
+      failedChannelNames: [],
+      unavailableChannelNames: ['leadership'],
+      ...backfillStatusCopy.unavailable,
+    })
+  })
+
+  it.each([
+    {
+      endRun: completeBackfillRun,
+      ending: 'finished',
+      failedChannelNames: [],
+      status: 'completed',
+    },
+    {
+      endRun: (backfillRunId: string) =>
+        failBackfillRun(backfillRunId, 'Discord answered 500'),
+      ending: 'failed',
+      failedChannelNames: ['leadership'],
+      status: 'failed',
+    },
+  ])(
+    'stops reading a channel as unavailable once a later backfill $ending',
+    async ({ endRun, failedChannelNames, status }) => {
+      const guild = await createGuild()
+      const channel = await createChannel({
+        guildId: guild.id,
+        name: 'leadership',
+      })
+      const refusedRun = await startBackfillRun(channel.id, minutesAgo(2))
+      const laterRun = await startBackfillRun(channel.id, minutesAgo(1))
+
+      await refuseBackfillRun(refusedRun.id)
+      await endRun(laterRun.id)
+
+      const { ingestion } = await fromSuccess(readIngestionStatus)(
+        {},
+        await ownerContext({ guildId: guild.id })
+      )
+
+      expect(ingestion.backfill).toMatchObject({
+        status,
+        channels: { [status]: 1, unavailable: 0 },
+        failedChannelNames,
+        unavailableChannelNames: [],
+      })
+    }
+  )
+
+  it('still speaks for the failed channel when another one is unavailable', async () => {
+    const guild = await createGuild()
+    const failing = await createChannel({
+      guildId: guild.id,
+      name: 'incident-room',
+    })
+    const hidden = await createChannel({
+      guildId: guild.id,
+      name: 'leadership',
+    })
+    const failedRun = await startBackfillRun(failing.id)
+    const refusedRun = await startBackfillRun(hidden.id)
+
+    await failBackfillRun(failedRun.id, 'Discord answered 500')
+    await refuseBackfillRun(refusedRun.id)
+
+    const { ingestion } = await fromSuccess(readIngestionStatus)(
+      {},
+      await ownerContext({ guildId: guild.id })
+    )
+
+    expect(ingestion.backfill).toMatchObject({
+      status: 'failed',
+      channels: { failed: 1, unavailable: 1 },
+      failedChannelNames: ['incident-room'],
+      unavailableChannelNames: ['leadership'],
+      ...backfillStatusCopy.failed,
+    })
+  })
+
+  it.each([
+    {
+      beside: 'whose finished backfill could not read some reactions',
+      status: 'reactionsUnread' as const,
+      visit: async (channelId: string) => {
+        const run = await startBackfillRun(channelId)
+
+        await leaveReactionsUnread(run.id, channelId)
+        await completeBackfillRun(run.id)
+      },
+    },
+    {
+      beside: 'still being backfilled',
+      status: 'running' as const,
+      visit: async (channelId: string) => {
+        await startBackfillRun(channelId)
+      },
+    },
+    {
+      beside: 'no backfill has visited',
+      status: 'running' as const,
+      visit: async () => {},
+    },
+    {
+      beside: 'whose backfill stalled',
+      status: 'stalled' as const,
+      visit: async (channelId: string) => {
+        await startBackfillRun(
+          channelId,
+          minutesAgo(backfillStallThresholdMinutes + 1)
+        )
+      },
+    },
+  ])(
+    'speaks for a channel $beside before one that is unavailable',
+    async ({ status, visit }) => {
+      const guild = await createGuild()
+      const channel = await createChannel({ guildId: guild.id })
+      const hidden = await createChannel({ guildId: guild.id })
+
+      await visit(channel.id)
+      await refuseBackfillRun((await startBackfillRun(hidden.id)).id)
+
+      const { ingestion } = await fromSuccess(readIngestionStatus)(
+        {},
+        await ownerContext({ guildId: guild.id })
+      )
+
+      expect(ingestion.backfill).toMatchObject({
+        status,
+        channels: { unavailable: 1 },
+        ...backfillStatusCopy[status],
+      })
+    }
+  )
+
+  it('names a removed channel neither as unavailable nor as failed', async () => {
+    const guild = await createGuild()
+    const context = await ownerContext({ guildId: guild.id })
+    const hidden = await createChannel({
+      guildId: guild.id,
+      name: 'leadership',
+    })
+    const failing = await createChannel({
+      guildId: guild.id,
+      name: 'incident-room',
+    })
+    const readBackfill = async () => {
+      const { ingestion } = await fromSuccess(readIngestionStatus)({}, context)
+
+      return ingestion.backfill
+    }
+
+    await refuseBackfillRun((await startBackfillRun(hidden.id)).id)
+    await failBackfillRun(
+      (await startBackfillRun(failing.id)).id,
+      'Discord answered 500'
+    )
+
+    expect(await readBackfill()).toMatchObject({
+      failedChannelNames: ['incident-room'],
+      unavailableChannelNames: ['leadership'],
+    })
+
+    await db()
+      .insertInto('channelRemovals')
+      .values([
+        { channelId: hidden.id, id: newId() },
+        { channelId: failing.id, id: newId() },
+      ])
+      .execute()
+
+    expect(await readBackfill()).toMatchObject({
+      status: 'never',
+      channels: { failed: 0, unavailable: 0 },
+      failedChannelNames: [],
+      unavailableChannelNames: [],
+    })
+  })
+
+  it('never repeats what Discord said about a channel that is unavailable', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const run = await startBackfillRun(channel.id)
+    const errorMessage = `discord-refused-${randomUUID()}`
+
+    await refuseBackfillRun(run.id, errorMessage)
+
+    const status = await fromSuccess(readIngestionStatus)(
+      {},
+      await ownerContext({ guildId: guild.id })
+    )
+
+    expect(status.ingestion.backfill.status).toBe('unavailable')
+    expect(JSON.stringify(status)).not.toContain(errorMessage)
+    expect(JSON.stringify(status)).not.toContain('errorMessage')
+  })
+
   it('reads only the newest backfill run of each channel', async () => {
     const guild = await createGuild()
     const channel = await createChannel({ guildId: guild.id })
@@ -685,7 +929,7 @@ describe('readIngestionStatus', () => {
       .values({
         id: newId(),
         backfillRunId: abandoned.id,
-        errorMessage: 'Missing Access',
+        errorMessage: 'Discord answered 500',
       })
       .execute()
     await db()
@@ -750,10 +994,12 @@ describe('readIngestionStatus', () => {
         reactionsUnread: 0,
         running: 0,
         stalled: 0,
+        unavailable: 0,
       },
       failedChannelNames: [],
       neverRanChannelCount: 0,
       reactionsUnreadChannelNames: [],
+      unavailableChannelNames: [],
       fetchedMessageCount: 0,
       storedMessageCount: 0,
       lastCheckedAt: null,
@@ -774,7 +1020,7 @@ describe('readIngestionStatus', () => {
       .values({
         id: newId(),
         backfillRunId: startedFirst.id,
-        errorMessage: 'Missing Access',
+        errorMessage: 'Discord answered 500',
       })
       .execute()
     await db()
@@ -828,7 +1074,7 @@ describe('readIngestionStatus', () => {
       .values({
         id: newId(),
         backfillRunId: run.id,
-        errorMessage: 'Missing Access',
+        errorMessage: 'Discord answered 500',
       })
       .execute()
 

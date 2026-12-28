@@ -140,18 +140,22 @@ async function readingOf(channel: Channel) {
   const { channels } = await fromSuccess(listChannels)({}, ownerContext())
 
   return {
-    failed: ingestion.backfill.failedChannelNames.includes(channel.name),
     listed: channels.some(({ channelId }) => channelId === channel.id),
+    unavailable: ingestion.backfill.unavailableChannelNames.includes(
+      channel.name
+    ),
   }
 }
 
-async function failedChannelCount() {
+async function troubledChannelCounts() {
   const { ingestion } = await fromSuccess(readIngestionStatus)(
     {},
     ownerContext()
   )
 
-  return ingestion.backfill.channels.failed
+  const { failed, unavailable } = ingestion.backfill.channels
+
+  return { failed, unavailable }
 }
 
 async function readersAnsweringWith(
@@ -222,11 +226,14 @@ describe('backfillIngestedChannels', () => {
       discordCreatedAt: '2026-07-30T09:00:00.000Z',
       mentionedDiscordUserIds: [ownerContext().owner.discordUserId],
     })
-    const failedBefore = await failedChannelCount()
+    const troubledBefore = await troubledChannelCounts()
 
     await reconnect(discord, [thread])
 
-    expect(await readingOf(thread)).toEqual({ failed: false, listed: true })
+    expect(await readingOf(thread)).toEqual({
+      listed: true,
+      unavailable: false,
+    })
 
     access.set(thread.discordChannelId, 'gone')
     discord.asked.length = 0
@@ -236,8 +243,11 @@ describe('backfillIngestedChannels', () => {
       `history of ${thread.discordChannelId}`,
       `whether ${thread.discordChannelId} is gone`,
     ])
-    expect(await readingOf(thread)).toEqual({ failed: false, listed: false })
-    expect(await failedChannelCount()).toBe(failedBefore)
+    expect(await readingOf(thread)).toEqual({
+      listed: false,
+      unavailable: false,
+    })
+    expect(await troubledChannelCounts()).toEqual(troubledBefore)
     expect(await removalsOf(thread)).toHaveLength(1)
     expect(await runsOf(thread)).toEqual([
       { errorMessage: null, refusalId: null },
@@ -270,7 +280,10 @@ describe('backfillIngestedChannels', () => {
 
     await reconnect(discord)
 
-    expect(await readingOf(channel)).toEqual({ failed: false, listed: false })
+    expect(await readingOf(channel)).toEqual({
+      listed: false,
+      unavailable: false,
+    })
     expect(await removalsOf(channel)).toHaveLength(1)
   })
 
@@ -289,8 +302,8 @@ describe('backfillIngestedChannels', () => {
     await refuseTheFinalBackfillOf(first)
     await refuseTheFinalBackfillOf(second)
 
-    expect(await readingOf(first)).toEqual({ failed: true, listed: true })
-    expect(await readingOf(second)).toEqual({ failed: true, listed: true })
+    expect(await readingOf(first)).toEqual({ listed: true, unavailable: true })
+    expect(await readingOf(second)).toEqual({ listed: true, unavailable: true })
 
     await reconnect(discord)
 
@@ -298,11 +311,17 @@ describe('backfillIngestedChannels', () => {
       `whether ${first.discordChannelId} is gone`,
       `whether ${second.discordChannelId} is gone`,
     ])
-    expect(await readingOf(first)).toEqual({ failed: false, listed: false })
-    expect(await readingOf(second)).toEqual({ failed: false, listed: false })
+    expect(await readingOf(first)).toEqual({
+      listed: false,
+      unavailable: false,
+    })
+    expect(await readingOf(second)).toEqual({
+      listed: false,
+      unavailable: false,
+    })
   })
 
-  it('keeps a thread the bot may not read as failed, asks once per reconnect, and clears it if it is deleted later', async () => {
+  it('keeps a thread the bot may not read as unavailable, asks once per reconnect, and clears it if it is deleted later', async () => {
     const thread = await createNamedChannel(1)
     const access = new Map<string, Access>([
       [thread.discordChannelId, 'hidden'],
@@ -318,7 +337,10 @@ describe('backfillIngestedChannels', () => {
       expect(discord.asked).toEqual([
         `whether ${thread.discordChannelId} is gone`,
       ])
-      expect(await readingOf(thread)).toEqual({ failed: true, listed: true })
+      expect(await readingOf(thread)).toEqual({
+        listed: true,
+        unavailable: true,
+      })
     }
 
     const { ingestion } = await fromSuccess(readIngestionStatus)(
@@ -327,15 +349,20 @@ describe('backfillIngestedChannels', () => {
     )
 
     expect(ingestion.backfill).toMatchObject({
-      status: 'failed',
-      ...backfillStatusCopy.failed,
+      status: 'unavailable',
+      channels: { failed: 0 },
+      failedChannelNames: [],
+      ...backfillStatusCopy.unavailable,
     })
     expect(await removalsOf(thread)).toHaveLength(0)
 
     access.set(thread.discordChannelId, 'gone')
     await reconnect(discord)
 
-    expect(await readingOf(thread)).toEqual({ failed: false, listed: false })
+    expect(await readingOf(thread)).toEqual({
+      listed: false,
+      unavailable: false,
+    })
   })
 
   it('records nothing about a thread whose lookup fails, and still looks up the ones after it', async () => {
@@ -358,9 +385,15 @@ describe('backfillIngestedChannels', () => {
       `whether ${unanswered.discordChannelId} is gone`,
       `whether ${deleted.discordChannelId} is gone`,
     ])
-    expect(await readingOf(unanswered)).toEqual({ failed: true, listed: true })
+    expect(await readingOf(unanswered)).toEqual({
+      listed: true,
+      unavailable: true,
+    })
     expect(await removalsOf(unanswered)).toHaveLength(0)
-    expect(await readingOf(deleted)).toEqual({ failed: false, listed: false })
+    expect(await readingOf(deleted)).toEqual({
+      listed: false,
+      unavailable: false,
+    })
   })
 
   it('looks nothing up when Discord would not list the channels', async () => {
@@ -381,7 +414,7 @@ describe('backfillIngestedChannels', () => {
     })
 
     expect(discord.asked).toEqual([])
-    expect(await readingOf(thread)).toEqual({ failed: true, listed: true })
+    expect(await readingOf(thread)).toEqual({ listed: true, unavailable: true })
   })
 })
 

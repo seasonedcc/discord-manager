@@ -1727,7 +1727,7 @@ function backfillableChannels(guildId: string) {
             eb
               .selectFrom('backfillRuns')
               .select('backfillRuns.id')
-              .whereRef('backfillRuns.channelId', '=', 'channels.id')
+              .where('backfillRuns.id', '=', newestBackfillRunOf(eb))
               .where('backfillRuns.createdAt', '>', lastArchivedAtOf(eb))
               .where((run) => run.or([runCompleted(run), runWasRefused(run)]))
           )
@@ -1817,23 +1817,9 @@ const listRefusedArchivedThreads = applySchema(
           eb
             .selectFrom('backfillRuns')
             .select('backfillRuns.id')
-            .whereRef('backfillRuns.channelId', '=', 'channels.id')
+            .where('backfillRuns.id', '=', newestBackfillRunOf(eb))
             .where('backfillRuns.createdAt', '>', lastArchivedAtOf(eb))
             .where(runWasRefused)
-        )
-      )
-      .where((eb) =>
-        eb.not(
-          eb.exists(
-            eb
-              .selectFrom('backfillRunCompletions')
-              .select('backfillRunCompletions.id')
-              .where(
-                'backfillRunCompletions.backfillRunId',
-                '=',
-                newestBackfillRunOf(eb)
-              )
-          )
         )
       )
       .orderBy('channels.createdAt', 'asc')

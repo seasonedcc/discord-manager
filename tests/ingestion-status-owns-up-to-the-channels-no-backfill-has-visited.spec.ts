@@ -16,6 +16,7 @@ type IngestionStatus = {
         reactionsUnread: number
         running: number
         stalled: number
+        unavailable: number
       }
       failedChannelNames: string[]
       fetchedMessageCount: number
@@ -27,6 +28,7 @@ type IngestionStatus = {
       status: string
       storedMessageCount: number
       summary: string
+      unavailableChannelNames: string[]
     }
     gateway: {
       activity: string
@@ -46,6 +48,7 @@ test('ingestion status owns up to the channels no backfill has visited', async (
     backfill,
     clock,
     cutShort,
+    keptFromTheBot,
     liveAheadOfTheSweep,
     longHistory,
     refusedThread,
@@ -86,6 +89,7 @@ test('ingestion status owns up to the channels no backfill has visited', async (
     reactionsUnread: 2,
     running: 1,
     stalled: 0,
+    unavailable: 1,
   })
   const { channels } = await session.call<ChannelList>('channels_list')
   const visited = Object.values(ingestion.backfill.channels).reduce(
@@ -102,6 +106,9 @@ test('ingestion status owns up to the channels no backfill has visited', async (
   assert.deepEqual([...ingestion.backfill.reactionsUnreadChannelNames].sort(), [
     backfill.reactionsUnread.channel.name,
     cutShort.retroThread.name,
+  ])
+  assert.deepEqual(ingestion.backfill.unavailableChannelNames, [
+    keptFromTheBot.leadership.name,
   ])
   assert.equal(
     ingestion.backfill.fetchedMessageCount,

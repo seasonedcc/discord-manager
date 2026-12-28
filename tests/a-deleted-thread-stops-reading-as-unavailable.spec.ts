@@ -8,10 +8,8 @@ import { test } from './spec'
 type IngestionStatus = {
   ingestion: {
     backfill: {
-      channels: { failed: number }
-      failedChannelNames: string[]
-      nextAction: string
-      status: string
+      channels: { failed: number; unavailable: number }
+      unavailableChannelNames: string[]
     }
   }
 }
@@ -20,7 +18,7 @@ type ChannelList = { channels: { channelId: string }[] }
 
 type CatchUp = { messages: { content: string; messageId: string }[] }
 
-test('a deleted thread stops reading as a failed backfill', async () => {
+test('a deleted thread stops reading as unavailable', async () => {
   const { clock, members } = fixtures()
   const session = await openMcpSession()
   const readBackfill = async () => {
@@ -35,9 +33,7 @@ test('a deleted thread stops reading as a failed backfill', async () => {
     return channels.some((channel) => channel.channelId === channelId)
   }
 
-  const healthy = await readBackfill()
-
-  assert.equal(healthy.channels.failed, 0)
+  const before = await readBackfill()
 
   const thread = await feed.observeChannel({
     category: 'Teams',
@@ -59,17 +55,21 @@ test('a deleted thread stops reading as a failed backfill', async () => {
   })
   await feed.lookUpRefusedThreads({ deleted: [] })
 
-  const unreadable = await readBackfill()
+  const refused = await readBackfill()
 
-  assert.equal(unreadable.status, 'failed')
-  assert.equal(unreadable.channels.failed, 1)
-  assert.deepEqual(unreadable.failedChannelNames, [thread.name])
-  assert.match(unreadable.nextAction, /View Channel/)
+  assert.deepEqual(refused.channels, {
+    ...before.channels,
+    unavailable: before.channels.unavailable + 1,
+  })
+  assert.deepEqual(
+    refused.unavailableChannelNames.filter((name) => name === thread.name),
+    [thread.name]
+  )
   assert.equal(await isListed(thread.id), true)
 
   await feed.lookUpRefusedThreads({ deleted: [thread] })
 
-  assert.deepEqual(await readBackfill(), healthy)
+  assert.deepEqual(await readBackfill(), before)
   assert.equal(await isListed(thread.id), false)
 
   const { messages } = await session.call<CatchUp>('messages_catch_up', {
