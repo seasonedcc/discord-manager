@@ -386,9 +386,12 @@ async function simulate(seed: number) {
     })
   }
 
-  async function changeAccess(channel: SimulatedChannel) {
+  async function changeAccess(
+    channel: SimulatedChannel,
+    hidesWhatItRefuses = chance(0.5)
+  ) {
     channel.isRefused = !channel.isRefused
-    channel.isHidden = channel.isRefused && chance(0.5)
+    channel.isHidden = channel.isRefused && hidesWhatItRefuses
     channel.isRefusedByAnEmptyAnswer =
       channel.isRefused && !channel.isHidden && chance(0.5)
     discord.learnPermissions()
@@ -411,6 +414,15 @@ async function simulate(seed: number) {
         await handleChannelsHidden([channel.discordChannelId])
       }
     )
+  }
+
+  async function hideForAMoment(channel: SimulatedChannel) {
+    if (channel.isRefused) return
+
+    await changeAccess(channel, true)
+    await post(channel, 1)
+    await changeAccess(channel)
+    await post(channel, 1)
   }
 
   async function connect() {
@@ -499,6 +511,7 @@ async function simulate(seed: number) {
     },
     { happen: () => archive(oneOf(discord.threads)), weight: 6 },
     { happen: () => changeAccess(oneOf(discord.channels)), weight: 2 },
+    { happen: () => hideForAMoment(oneOf(discord.channels)), weight: 2 },
     { happen: connect, weight: 3 },
     { happen: disconnect, weight: 2 },
     { happen: kill, weight: 1 },
