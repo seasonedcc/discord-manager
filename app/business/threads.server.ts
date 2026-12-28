@@ -2,6 +2,7 @@ import { InputError, applySchema } from 'composable-functions'
 import type { ExpressionBuilder, Transaction } from 'kysely'
 import { z } from 'zod'
 import { ownerContextSchema } from '~/business/auth.server'
+import { nameDiscordGivesHiddenChannels } from '~/business/channels.common'
 import {
   ThreadCreateAlreadyThreadedError,
   ThreadCreateGoneError,
@@ -68,6 +69,7 @@ function latestChannelDetailsOf(eb: ExpressionBuilder<DB, 'channels'>) {
     .selectFrom('channelDetailRevisions')
     .select('channelDetailRevisions.id')
     .whereRef('channelDetailRevisions.channelId', '=', 'channels.id')
+    .where('channelDetailRevisions.name', '!=', nameDiscordGivesHiddenChannels)
     .orderBy('channelDetailRevisions.createdAt', 'desc')
     .orderBy('channelDetailRevisions.id', 'desc')
     .limit(1)

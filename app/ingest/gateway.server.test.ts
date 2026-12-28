@@ -2,6 +2,7 @@ import { randomInt, randomUUID } from 'node:crypto'
 import Database from 'better-sqlite3'
 import { fromSuccess } from 'composable-functions'
 import {
+  ChannelFlagsBitField,
   ChannelType,
   Client,
   Collection,
@@ -961,8 +962,10 @@ function deliveredMessage({
       username: `username-${randomUUID()}`,
     },
     channel: {
+      flags: new ChannelFlagsBitField(),
       guildId: configuredGuildId,
       id: randomUUID(),
+      isDMBased: () => false,
       isTextBased: () => true,
       isThread: () => false,
       name: `channel-${randomUUID()}`,
@@ -2605,8 +2608,10 @@ describe('observeReactions', () => {
 
 describe('makeChannelHistoryFetcher', () => {
   const readableTextChannel = {
+    flags: new ChannelFlagsBitField(),
     isDMBased: () => false,
     isTextBased: () => true,
+    isThread: () => false,
     isVoiceBased: () => false,
     permissionsFor: () => null,
   }

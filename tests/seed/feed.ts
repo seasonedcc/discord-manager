@@ -1,5 +1,6 @@
 import { type Result, fromSuccess } from 'composable-functions'
 import {
+  ChannelFlagsBitField,
   type Client,
   Collection,
   Events,
@@ -58,6 +59,7 @@ type SeededChannel = {
 }
 
 type ScriptedChannel = {
+  flags: ChannelFlagsBitField
   guildId: string
   id: string
   isDMBased: () => boolean
@@ -201,6 +203,7 @@ function scriptChannel({
   name: string
 }): ScriptedChannel {
   return {
+    flags: new ChannelFlagsBitField(),
     guildId: ownerContext().owner.guildId,
     id: discordChannelId,
     isDMBased: () => false,
@@ -525,8 +528,10 @@ function draftHistory({
 const readWithoutReadMessageHistory = makeChannelHistoryFetcher({
   channels: {
     fetch: async () => ({
+      flags: new ChannelFlagsBitField(),
       isDMBased: () => false,
       isTextBased: () => true,
+      isThread: () => false,
       isVoiceBased: () => false,
       messages: { fetch: async () => new Collection() },
       permissionsFor: () => new PermissionsBitField('ViewChannel'),

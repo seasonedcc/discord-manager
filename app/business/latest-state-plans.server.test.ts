@@ -29,6 +29,7 @@ const backfillCursorSteps = [
   'SEARCH gateway_connections USING COVERING INDEX gateway_connections_created_at_index (created_at>?)',
   'SEARCH gateway_disconnections USING COVERING INDEX gateway_disconnections_created_at_index (created_at>?)',
   'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=? AND created_at>?)',
+  'SEARCH backfill_run_refusals EXISTS USING INDEX backfill_run_refusals_run_id_created_at_index (backfill_run_id=?)',
   'SEARCH backfill_run_advances USING COVERING INDEX backfill_run_advances_run_id_reached_discord_message_id_index (backfill_run_id=?)',
   'SEARCH messages USING INDEX messages_channel_id_discord_created_at_index (channel_id=?)',
 ]
@@ -86,7 +87,7 @@ const unindexedForeignKeyChildrenOfMessages = [
 ]
 
 const latestChannelDetailsStep =
-  'SEARCH channel_detail_revisions USING COVERING INDEX channel_detail_revisions_channel_id_created_at_id_index (channel_id=?)'
+  'SEARCH channel_detail_revisions USING INDEX channel_detail_revisions_channel_id_created_at_id_index (channel_id=?)'
 
 const latestChannelAttributeSteps = [
   'SEARCH channel_topic_changes USING INDEX channel_topic_changes_channel_id_created_at_id_index (channel_id=?)',
@@ -292,10 +293,7 @@ describe('recordChannelSnapshot', () => {
       {
         latestStateTables,
         scanning: [],
-        reaches: [
-          'SEARCH channel_detail_revisions USING INDEX channel_detail_revisions_channel_id_created_at_id_index (channel_id=?)',
-          ...latestChannelAttributeSteps,
-        ],
+        reaches: [latestChannelDetailsStep, ...latestChannelAttributeSteps],
       }
     )
   })
@@ -406,7 +404,10 @@ describe('reconcileThreadArchivings', () => {
       {
         latestStateTables,
         scanning: ['guilds'],
-        reaches: [latestChannelDetailsStep, ...latestArchivedStateSteps],
+        reaches: [
+          'SEARCH channel_detail_revisions USING COVERING INDEX channel_detail_revisions_channel_id_created_at_id_index (channel_id=?)',
+          ...latestArchivedStateSteps,
+        ],
       }
     )
   })

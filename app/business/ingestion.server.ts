@@ -1321,7 +1321,13 @@ function newestSweepStartVouchingFor({
     .limit(1)
 }
 
-function firstInterruptionSince(settledAt: Expression<string | null>) {
+function firstInterruptionSince({
+  channelId,
+  settledAt,
+}: {
+  channelId: Expression<string>
+  settledAt: Expression<string | null>
+}) {
   const connectedBefore = db()
     .selectFrom('gatewayConnections')
     .select(({ fn }) => fn.max('gatewayConnections.createdAt').as('at'))
@@ -1347,6 +1353,16 @@ function firstInterruptionSince(settledAt: Expression<string | null>) {
             .where('gatewayDisconnections.createdAt', '>=', ({ fn, val }) =>
               fn.coalesce(connectedBefore, val(''))
             )
+        )
+        .unionAll(
+          db()
+            .selectFrom('backfillRuns')
+            .select(({ fn }) =>
+              fn.min<string | null>('backfillRuns.createdAt').as('at')
+            )
+            .where('backfillRuns.channelId', '=', channelId)
+            .where('backfillRuns.createdAt', '>=', settledAt)
+            .where(runWasRefused)
         )
         .as('interruptions')
     )
@@ -1403,14 +1419,13 @@ function backfillCursorOf(eb: ExpressionBuilder<DB, 'channels'>) {
     .with(
       (cte) => cte('interrupted').materialized(),
       (qb) =>
-        qb
-          .selectFrom('settled')
-          .select(({ ref }) => [
-            'settled.settledAt',
-            firstInterruptionSince(ref('settled.settledAt')).as(
-              'interruptedAt'
-            ),
-          ])
+        qb.selectFrom('settled').select(({ ref }) => [
+          'settled.settledAt',
+          firstInterruptionSince({
+            channelId: eb.ref('channels.id'),
+            settledAt: ref('settled.settledAt'),
+          }).as('interruptedAt'),
+        ])
     )
     .selectFrom('interrupted')
     .select(({ cast, fn, lit, ref }) => {

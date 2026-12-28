@@ -2,6 +2,7 @@ import { applySchema } from 'composable-functions'
 import { type ExpressionBuilder, sql } from 'kysely'
 import { z } from 'zod'
 import { ownerContextSchema } from '~/business/auth.server'
+import { nameDiscordGivesHiddenChannels } from '~/business/channels.common'
 import {
   type BackfillStatus,
   backfillStatusCopy,
@@ -74,6 +75,7 @@ function latestChannelDetailsOf(eb: ExpressionBuilder<DB, 'channels'>) {
     .selectFrom('channelDetailRevisions')
     .select('channelDetailRevisions.id')
     .whereRef('channelDetailRevisions.channelId', '=', 'channels.id')
+    .where('channelDetailRevisions.name', '!=', nameDiscordGivesHiddenChannels)
     .orderBy('channelDetailRevisions.createdAt', 'desc')
     .orderBy('channelDetailRevisions.id', 'desc')
     .limit(1)
@@ -280,6 +282,7 @@ function channelBackfillStates(guildId: string) {
 
 function worstChannelState({
   channels,
+  lastCheckedAt,
   neverRanChannelCount,
 }: {
   channels: {
@@ -290,6 +293,7 @@ function worstChannelState({
     stalled: number
     unavailable: number
   }
+  lastCheckedAt: string | null
   neverRanChannelCount: number
 }): BackfillStatus {
   if (channels.failed > 0) return 'failed'
@@ -301,7 +305,7 @@ function worstChannelState({
   }
   if (channels.completed > 0) return 'completed'
 
-  return 'never'
+  return lastCheckedAt ? 'nothingReadable' : 'never'
 }
 
 const readGatewayActivity = applySchema(
@@ -332,7 +336,11 @@ const readIngestionStatus = applySchema(
     unavailable: channelsIn('unavailable').length,
   }
   const neverRanChannelCount = channelsIn('neverRan').length
-  const status = worstChannelState({ channels, neverRanChannelCount })
+  const status = worstChannelState({
+    channels,
+    lastCheckedAt,
+    neverRanChannelCount,
+  })
 
   return {
     ingestion: {

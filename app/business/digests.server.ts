@@ -2,6 +2,7 @@ import { InputError, applySchema } from 'composable-functions'
 import { type ExpressionBuilder, type SqlBool, sql } from 'kysely'
 import { z } from 'zod'
 import { ownerContextSchema } from '~/business/auth.server'
+import { nameDiscordGivesHiddenChannels } from '~/business/channels.common'
 import {
   catchUpSinceSchema,
   digestMessageLimit,
@@ -146,6 +147,7 @@ function latestChannelDetailsOf(eb: ExpressionBuilder<DB, 'messages'>) {
     .selectFrom('channelDetailRevisions')
     .select('channelDetailRevisions.id')
     .whereRef('channelDetailRevisions.channelId', '=', 'messages.channelId')
+    .where('channelDetailRevisions.name', '!=', nameDiscordGivesHiddenChannels)
     .orderBy('channelDetailRevisions.createdAt', 'desc')
     .orderBy('channelDetailRevisions.id', 'desc')
     .limit(1)

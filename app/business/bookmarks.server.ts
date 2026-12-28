@@ -19,6 +19,7 @@ import {
   setBookmarkReasonSchema,
   snoozeBookmarkSchema,
 } from '~/business/bookmarks.common'
+import { nameDiscordGivesHiddenChannels } from '~/business/channels.common'
 import {
   messageAttachmentsSchema,
   messageEmbedsSchema,
@@ -215,6 +216,7 @@ function latestChannelDetailsOf(eb: ExpressionBuilder<DB, 'messages'>) {
     .selectFrom('channelDetailRevisions')
     .select('channelDetailRevisions.id')
     .whereRef('channelDetailRevisions.channelId', '=', 'messages.channelId')
+    .where('channelDetailRevisions.name', '!=', nameDiscordGivesHiddenChannels)
     .orderBy('channelDetailRevisions.createdAt', 'desc')
     .orderBy('channelDetailRevisions.id', 'desc')
     .limit(1)
