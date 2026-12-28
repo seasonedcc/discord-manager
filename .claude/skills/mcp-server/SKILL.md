@@ -1,28 +1,39 @@
 ---
 name: mcp-server
-description: Build and extend the MCP stdio server in app/mcp/ — the product's entire user surface — keeping the tool surface equal to the business surface. Use when adding or changing a tool, wiring a new domain into the server, editing app/mcp/*, working on the parity test or its exemptions, naming a tool, or shaping a tool's input schema at the JSON boundary.
+description: Build and extend the MCP server in app/mcp/, over stdio and HTTP — the product's entire user surface — keeping the tool surface equal to the business surface. Use when adding or changing a tool, wiring a new domain into the server, editing app/mcp/*, working on the parity test or its exemptions, naming a tool, or shaping a tool's input schema at the JSON boundary.
 ---
 
 # MCP Server
 
 Everything here documents the repository as it is on `main`. If `main` disagrees with this file, `main` wins: follow it and flag the drift.
 
-Discord Manager has no web UI. The MCP server is how the owner uses the product: an MCP client spawns `pnpm run mcp` over stdio and calls **tools** that are thin projections of the business layer. The rule that keeps this honest: **the MCP server never serves more, and never less, than the business layer serves the owner** — enforced by the parity test.
+Discord Manager has no web UI. The MCP server is how the owner uses the product: an MCP client spawns `pnpm run mcp` over stdio, or reaches `pnpm run mcp:http` over the network, and calls **tools** that are thin projections of the business layer. The rule that keeps this honest: **the MCP server never serves more, and never less, than the business layer serves the owner** — enforced by the parity test.
 
 ## Architecture map
 
 ```
 app/mcp/
-  tool.ts                   McpTool shape (name, description, inputSchema, wraps, execute)
-  server.server.ts          stdio server: listTools / callTool dispatch, JSON-schema projection
+  tool.ts                   McpTool shape (name, description, inputSchema, readOnly, wraps, execute)
+  server.server.ts          makeMcpServer: listTools / callTool dispatch, JSON-schema projection; the stdio start
+  http.server.ts            the HTTP transport around makeMcpServer: token check, /mcp, /health
   registry.server.ts        accumulate-only array of every domain's tools
   tools/<domain>.server.ts  one array per domain (channelsTools, bookmarksTools, …)
-  run.ts                    entrypoint — `pnpm run mcp`
+  run.ts                    stdio entrypoint — `pnpm run mcp`
+  run-http.ts               HTTP entrypoint — `pnpm run mcp:http`: settings, listen failures, signals
   parity.test.ts            every business capability is wrapped xor exempt
   parity-exemptions.ts      business functions that are not owner capabilities, with a reason each
 ```
 
-The server is stdio-only and single-owner. There is no network listener, no bearer token, no consent screen, and no scope model — the process is spawned by the owner's own client on the owner's own machine, and the configured owner is the only identity.
+The server is single-owner whichever way it is served: no consent screen, no scope model, and the configured owner is the only identity.
+
+- **stdio** has no network listener and no token — the owner's own client spawns the process on the owner's own machine.
+- **HTTP** is for an owner who hosts the bot away from their assistant. Every `/mcp` request carries `Authorization: Bearer <MCP_HTTP_TOKEN>`, checked before the method is judged or the body is read. That is transport **authentication**: it proves the client is the owner's and decides nothing about what a call may do. It is stateless — a fresh server and transport per POST, JSON answers, no session, no stream — so a restart costs a connected client nothing.
+
+Stopping the HTTP server loses nothing: calls under way finish and their answers arrive whole. Two choices hold that up, and a test goes red without either — `package.json` launches it with `node --import tsx`, because the `tsx` CLI kills a process too busy to react to a signal, and `stop()` closes only the listener, because `http.Server`'s own `close` cuts off an answer still being downloaded.
+
+Both transports build their server through `makeMcpServer()`. A tool, a hint or a handler goes there or in the registry, never in one transport, so the two can never offer different tools.
+
+`/health` is the one thing HTTP answers without a token, so it says only yes or no. It must look for the store file before it touches `db()`, which creates a missing one — and an empty file at `DATABASE_PATH` makes `pnpm run db:import` refuse to restore a backup there.
 
 ## THE ONE RULE
 
@@ -42,6 +53,7 @@ Add a tool by appending to its domain array in `tools/<domain>.server.ts`; for a
 - **Name**: `snake_case`, `<domain>_<verb_phrase>` — `channels_list`, `bookmarks_resolve`, `messages_catch_up`, `messages_send`. One tool, one capability.
 - **Description**: outcome-oriented, stating what the caller gets. "Post a message to a channel as the owner's bot, optionally as a reply." Not "calls sendMessage".
 - **inputSchema**: reuse the business function's own exported schema. Never redefine a schema the function already owns — a redefinition drifts, and the drift is invisible until a caller hits it. When the business layer narrows a function for the owner — a wrapper that pins a field the owner never chooses — the tool wraps the **narrowed** door. Exposing the wider raw schema hands the MCP caller a choice the product denies, which breaks the never-more half of THE ONE RULE even though every gate still passes.
+- **readOnly**: `true` when nothing the owner sees in Discord or in their bookmarks changes because they asked, `false` otherwise. It reaches the client as MCP's `readOnlyHint`, and a client may skip the owner's approval on the strength of it, so a tool that posts, opens or files anything is never `true`. Telemetry a read appends does not count: `messages_fetch` is read-only. The test in `server.server.test.ts` names every tool that is not, so a new one joins that list deliberately.
 - **wraps**: `['<module>.<functionName>']` — the business function the parity test pairs this tool to.
 - **execute**: `(input, context) => businessFn(input, context)`. The context is the real owner context, already built.
 
@@ -98,7 +110,7 @@ Build the owner context directly from test fixtures and call `listTools` / `call
 - **Denial** — a context missing the capability flag surfaces the business layer's exact error message through the tool result.
 - **Happy path** — a real call writes the expected event row (`bookmarks_resolve` appends a `bookmarkRemovals` row) or returns real stored data.
 
-Load `testing` for fixtures, the append-only test doctrine, and the end-to-end specs that drive this server over a real stdio transport.
+Load `testing` for fixtures, the append-only test doctrine, and the end-to-end specs that drive this server over its real transports.
 
 **Proving a gate without weakening committed source.** When proving a guard would require neutering committed code, prove it through the injection seam instead: assert the real tool denies, then pass an in-memory spread-copy of that same tool with the guard neutered and assert the copy stops denying. Committed source never changes, and because both assertions run the same tool object, a wrong-name false green is ruled out too.
 

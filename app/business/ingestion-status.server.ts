@@ -6,6 +6,7 @@ import {
   type BackfillStatus,
   backfillStatusCopy,
   gatewayActivityCopy,
+  readGatewayActivitySchema,
   readIngestionStatusSchema,
 } from '~/business/ingestion-status.common'
 import {
@@ -40,6 +41,25 @@ function newestOf(instants: (string | null)[]) {
       instant && (!newest || instant > newest) ? instant : newest,
     null
   )
+}
+
+async function readGatewaySignals() {
+  const lastConnectedAt = await newestEventAt('gatewayConnections')
+  const lastDisconnectedAt = await newestEventAt('gatewayDisconnections')
+  const lastHeartbeatAt = await newestEventAt('gatewayHeartbeats')
+
+  const observedAt = new Date().toISOString()
+  const lastAliveAt = newestOf([lastConnectedAt, lastHeartbeatAt])
+  const activity = deriveGatewayActivity({
+    lastAliveAt,
+    lastDisconnectedAt,
+    observedAt,
+  })
+
+  return {
+    observedAt,
+    gateway: { activity, lastAliveAt, lastConnectedAt, lastDisconnectedAt },
+  }
 }
 
 function latestChannelDetailsOf(eb: ExpressionBuilder<DB, 'channels'>) {
@@ -210,25 +230,24 @@ function worstChannelState({
   return 'never'
 }
 
+const readGatewayActivity = applySchema(
+  readGatewayActivitySchema,
+  ingestionStatusContextSchema
+)(async () => {
+  const { gateway } = await readGatewaySignals()
+
+  return { gateway }
+})
+
 const readIngestionStatus = applySchema(
   readIngestionStatusSchema,
   ingestionStatusContextSchema
 )(async (_input, context) => {
-  const lastConnectedAt = await newestEventAt('gatewayConnections')
-  const lastDisconnectedAt = await newestEventAt('gatewayDisconnections')
-  const lastHeartbeatAt = await newestEventAt('gatewayHeartbeats')
-
+  const { gateway, observedAt } = await readGatewaySignals()
   const states = await channelBackfillStates(context.owner.guildId).execute()
   const channelsIn = (state: ChannelBackfillState) =>
     states.filter((channel) => channel.state === state)
 
-  const observedAt = new Date().toISOString()
-  const lastAliveAt = newestOf([lastConnectedAt, lastHeartbeatAt])
-  const activity = deriveGatewayActivity({
-    lastAliveAt,
-    lastDisconnectedAt,
-    observedAt,
-  })
   const channels = {
     completed: channelsIn('completed').length,
     failed: channelsIn('failed').length,
@@ -242,13 +261,7 @@ const readIngestionStatus = applySchema(
   return {
     ingestion: {
       observedAt,
-      gateway: {
-        activity,
-        lastAliveAt,
-        lastConnectedAt,
-        lastDisconnectedAt,
-        ...gatewayActivityCopy[activity],
-      },
+      gateway: { ...gateway, ...gatewayActivityCopy[gateway.activity] },
       backfill: {
         status,
         channels,
@@ -272,4 +285,4 @@ const readIngestionStatus = applySchema(
   }
 })
 
-export { readIngestionStatus }
+export { readGatewayActivity, readIngestionStatus }

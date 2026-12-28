@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { httpEnvironmentSchema } from '~/env.server'
 import { registeredTools } from '~/mcp/registry.server'
 import { describe, expect, it } from '~/test/prelude'
 
@@ -46,6 +47,24 @@ describe('the README tool table', () => {
       unregistered,
       'The README tool table promises these tools, but the MCP server registers nothing by those names, so an owner asking for them gets an error. Drop their rows from the table under "## The tools" — or correct the name there if a tool was renamed'
     ).toEqual([])
+  })
+})
+
+describe('the README steps to host the tools', () => {
+  it('shows a placeholder token that mcp:http refuses', () => {
+    const placeholder = readme.match(/^MCP_HTTP_TOKEN=(\S+)$/m)?.[1]
+    const { success } = httpEnvironmentSchema.safeParse({
+      MCP_HTTP_TOKEN: placeholder,
+    })
+
+    expect(
+      placeholder,
+      'README.md no longer shows a MCP_HTTP_TOKEN= line under "Host it on a server", so this guard read nothing. Restore the line, or teach this test the shape that replaced it'
+    ).toBeDefined()
+    expect(
+      success,
+      'mcp:http would start with the token README.md shows, so an owner who copies the line as it is serves their store behind a secret anyone can read there. Show a placeholder that httpEnvironmentSchema refuses'
+    ).toBe(false)
   })
 })
 

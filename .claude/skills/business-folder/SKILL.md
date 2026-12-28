@@ -15,7 +15,7 @@ Every file is named after the **business domain** it serves, every function belo
 
 ## Transport independence
 
-Business functions never import `@modelcontextprotocol/sdk`, never import a discord.js gateway `Client`, and never touch `process.argv`, stdio, or process lifecycle. Those dependencies tie domain logic to the current transport and make it impossible to extract.
+Business functions never import `@modelcontextprotocol/sdk`, never import a discord.js gateway `Client`, and never touch `process.argv`, stdio, HTTP requests, or process lifecycle. Those dependencies tie domain logic to the current transport and make it impossible to extract.
 
 ### What belongs in business files
 
@@ -27,7 +27,7 @@ Business functions never import `@modelcontextprotocol/sdk`, never import a disc
 ### What belongs in the transports
 
 - `app/ingest/` — constructing the discord.js `Client`, declaring intents and partials, registering gateway event listeners, reconnect handling, the daemon entrypoint. Handlers translate an event into arguments and call one business function.
-- `app/mcp/` — the `McpTool` shape, JSON-schema projection, `listTools`/`callTool` dispatch, the stdio transport, the process entrypoint. Load `mcp-server` for that layer's rules.
+- `app/mcp/` — the `McpTool` shape, JSON-schema projection, `listTools`/`callTool` dispatch, the stdio and HTTP transports, the process entrypoints. Load `mcp-server` for that layer's rules.
 - `app/db/scripts/` — migration, rollback, and codegen entrypoints.
 
 A gateway handler or a tool that contains a domain decision is a bug in the layering: push the decision into `app/business/`.

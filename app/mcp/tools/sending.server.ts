@@ -47,6 +47,7 @@ const sendingTools: McpTool[] = [
     description:
       'Post a message to a channel as your bot, optionally as a reply to a message the bot has ingested in that same channel. Answers with `send`, whose `status` must be read: delivered means it is live in the channel, skipped means it never went out and `reason` says why, failed means Discord refused it or could not be reached. To make another attempt at an earlier send, pass its `requestId` as `retryOfRequestId` — the send is then refused outright unless that attempt provably never reached the channel, so a message can never be posted twice this way. Read `summary` and `nextAction` to the owner rather than retrying blindly.',
     inputSchema: sendMessageSchema,
+    readOnly: false,
     wraps: ['sending.sendMessage'],
     execute: (input, context) =>
       sendMessage(postThroughDiscord)(input, context),
@@ -56,6 +57,7 @@ const sendingTools: McpTool[] = [
     description:
       'Read where a message you sent ended up — delivered, skipped, failed, pending while it is still on its way, or stalled when nothing was ever recorded — and what to do next. `canRetry` says whether another attempt at it would be accepted, `retryOfRequestId` names the send this one was an attempt at, and `retries` lists the attempts made at this one with where each of them stands.',
     inputSchema: readMessageSendStatusSchema,
+    readOnly: true,
     wraps: ['sending.readMessageSendStatus'],
     execute: (input, context) => readMessageSendStatus(input, context),
   },

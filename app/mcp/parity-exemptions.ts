@@ -15,6 +15,11 @@ const parityExemptions: ParityExemption[] = [
       'Builds the owner context each transport hands to the business layer. It is the gate itself, not a capability.',
   },
   {
+    functionName: 'ingestion-status.readGatewayActivity',
+    reason:
+      'Answers the /health probe a monitor polls when the tools are served over HTTP. The owner reads the same gateway activity, with what to do about it, through ingestion_status.',
+  },
+  {
     functionName: 'ingestion.backfillChannel',
     reason:
       'A scheduler job the ingest daemon enqueues per channel. The owner reads what it produced through ingestion_status.',

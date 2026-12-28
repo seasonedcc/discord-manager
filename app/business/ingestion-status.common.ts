@@ -67,7 +67,14 @@ const gatewayActivityCopy = {
   },
 } satisfies Record<GatewayActivity, IngestionGuidance>
 
+const readGatewayActivitySchema = z.object({})
+
 const readIngestionStatusSchema = z.object({})
 
-export { backfillStatusCopy, gatewayActivityCopy, readIngestionStatusSchema }
+export {
+  backfillStatusCopy,
+  gatewayActivityCopy,
+  readGatewayActivitySchema,
+  readIngestionStatusSchema,
+}
 export type { BackfillStatus, IngestionGuidance }

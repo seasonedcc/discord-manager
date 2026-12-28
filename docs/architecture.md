@@ -33,20 +33,22 @@ Two processes share one SQLite database file (WAL mode makes this safe):
   append needing neither retries nor dedupe, and a backfill busy for minutes is not a dead
   gateway, so queueing it would let a long sweep read as silence. Each beat is gated on the
   client actually being ready — a beat is a claim about the link, not about the process.
-- The MCP server — a stdio process the owner's AI client spawns per session (wired via
-  `.mcp.json`). It reads the store, and it calls Discord's REST API four ways over: to post
-  sends, to read one message live for `messages_fetch`, to create a thread for
-  `threads_create`, and to read the server's roles, the owner's membership, its channels and
-  its active threads for `roles_list` and `channels_access`. It writes only what those calls
-  observe — the telemetry of every call it
-  makes, the deletion Discord reports when a message the store holds is gone from there, and
-  the channel rows describing a thread it just created, so `channels_list` shows the thread
-  before the daemon has heard of it. That last one makes the MCP process a second writer of
-  ingested structure; the daemon's `THREAD_CREATE` handler dedupes against it, because
+- The MCP server — either `pnpm run mcp`, a stdio process the owner's AI client spawns per
+  session (wired via `.mcp.json`), or `pnpm run mcp:http`, a long-running one that serves
+  the same tools to a client on another machine (see [Serving over
+  HTTP](#serving-over-http)). It reads the store, and it calls Discord's REST API four
+  ways over: to post sends, to read one message live for `messages_fetch`, to create a
+  thread for `threads_create`, and to read the server's roles, the owner's membership, its
+  channels and its active threads for `roles_list` and `channels_access`. It writes only
+  what those calls observe — the telemetry of every call it makes, the deletion Discord
+  reports when a message the store holds is gone from there, and the channel rows
+  describing a thread it just created, so `channels_list` shows the thread before the
+  daemon has heard of it. That last one makes the MCP process a second writer of ingested
+  structure; the daemon's `THREAD_CREATE` handler dedupes against it, because
   `findOrCreateChannel` appends a detail revision only when the name or the thread flag
   differs, and the row the MCP process wrote already carries both. It never writes message
-  content: the daemon stays the only writer of messages, revisions, embeds, attachments and
-  reactions.
+  content: the daemon stays the only writer of messages, revisions, embeds, attachments
+  and reactions.
 
 Both processes are thin shells over `app/business/` functions.
 
@@ -90,13 +92,17 @@ app/
     db.server.ts        the product's Kysely instance (makeDb<DB>())
     types.d.ts          generated from migrations/ on a throwaway store — never hand-edited
     dev-seed/           local seed, refused unless the ids are Discord-shaped and the store is empty
-  env.server.ts     the product's typed env, plus the startup guard both entrypoints call
+  env.server.ts     the product's typed env, the settings only mcp:http reads, and the
+                    startup guards the entrypoints call
   mcp/
     tool.ts             McpTool shape
-    server.server.ts    stdio server: listTools/callTool, JSON-schema projection
+    server.server.ts    makeMcpServer, which both transports serve: listTools/callTool,
+                        JSON-schema projection
+    http.server.ts      HTTP transport: token check, /mcp, /health
     discord-rest.server.ts  the lazy REST client every tool's Discord transport calls
     registry.server.ts  accumulate-only tool array
     run.ts              stdio entrypoint
+    run-http.ts         HTTP entrypoint: settings, listen failures, signals
     tools/<domain>.server.ts
     parity.test.ts      every business capability wrapped xor exempt, with reasons
     parity-exemptions.ts
@@ -109,10 +115,12 @@ app/
     file-setup.ts       a private copy of that store for each test file
     fixtures.ts         createGuild/createChannel/createMessage/ownerContext factories
 tests/
-  *.spec.ts             behavior-sentence specs driving the real MCP server over stdio
+  *.spec.ts             behavior-sentence specs driving the real MCP server
   spec.ts               the one-test-per-file registrar
   run-e2e.ts            fresh store, seed, run every spec, then the coverage gate
-  mcp-client.ts         stdio client harness + the local Discord double
+  store.ts              a freshly migrated store, for the run and for a spec needing its own,
+                        and a hold on the write lock for a spec that needs a busy one
+  mcp-client.ts         stdio and HTTP client harness + the local Discord double
   discord-ids.ts        run-unique Discord snowflakes for seeds and specs
   coverage/gate.ts      every registered MCP tool must be exercised by the suite
   coverage/pending.ts   tools no spec reaches yet; the list only ever shrinks
@@ -540,7 +548,10 @@ store — never the bot token, which only the transports read when they call Dis
 `ownerContextSchema` still carries `z.literal(true)` capability flags
 (`canReadMessages`, `canManageBookmarks`, `canSendMessages`) so every business function
 validates its context and the gates stay testable. The MCP layer
-contains zero authorization — tools call business functions with the real context.
+contains zero authorization — tools call business functions with the real context. The token
+`mcp:http` asks for is authentication of the transport, not a fourth layer: it settles that
+the client is the owner's, and every call behind it passes the same `ownerContext()` a stdio
+call does.
 
 ## MCP tools (v1)
 
@@ -560,6 +571,11 @@ Names are `<domain>_<verb_phrase>`, descriptions outcome-oriented, input schemas
 business functions' own exported schemas, dates cross the boundary as ISO strings. The
 parity test keeps the tool surface equal to the business surface.
 
+Every tool declares `readOnly`, projected as MCP's `readOnlyHint`, so a client can let reads
+through and still ask before a change. The line is what the owner would notice: posting,
+opening a thread, and touching a bookmark or a reason are changes, while the telemetry a live
+read appends is not. A unit test names every tool that is not read-only.
+
 `activity_since` is the one tool that can block. Given `waitSeconds` it re-runs its
 counting query about once a second until a stream comes back non-zero or the deadline
 passes, and returns whatever that last check saw — a long poll, so a standing watch wakes
@@ -567,6 +583,47 @@ within seconds of a message instead of costing the assistant a turn per polling 
 and needs no access to the database file. The cap of 55 seconds keeps a wait inside the
 one-minute request timeout MCP clients typically apply. Nothing about it is stateful: it
 is a read path, with no table and no event of its own.
+
+## Serving over HTTP
+
+`pnpm run mcp:http` puts the same server behind `node:http` and the SDK's Streamable HTTP
+transport, for an owner who hosts the bot away from their assistant. `makeMcpServer()` builds
+the server for both transports, so neither can offer a tool or a hint the other lacks.
+
+It is stateless. Every POST to `/mcp` gets a server and a transport of its own, both closed
+when the response closes, and the answer is plain JSON: no tool sends anything before its
+result, so there is nothing to stream and no session to remember or lose. That is what makes a
+restart invisible to a connected client. Any other method is a 405, which Streamable HTTP
+clients read as "no stream here" and carry on.
+
+The token is checked before the method is judged or the body is read, by comparing SHA-256
+digests in constant time, and a missing token and a wrong one get the same 401. Nothing
+limits how often a client may try, so the length is what keeps a token from being guessed,
+and `mcp:http` refuses to start with one under 32 characters. The settings live in
+`httpEnvironmentSchema`, apart from the product's env, because the token is required and its
+absence must never stop the daemon or the stdio server. The default address is loopback: the
+process speaks plain HTTP, and encryption belongs to whatever the owner puts in front of it.
+
+`/health` answers a monitor that holds no token, so it says yes or no and never why. Yes means
+the gateway activity `ingestion_status` reports is `receiving`; both read it through one
+derivation, and `readGatewayActivity` skips the per-channel backfill reading a poll has no use
+for. It looks for the store file before touching `db()`, because opening a missing store
+creates it, and `db:import` refuses to restore over a file that exists.
+
+SIGTERM and SIGINT close the listener and every connection with nothing left to answer. The
+others close as their last answer is delivered whole, however slowly the client reads it, and
+anything asked on them after the signal goes unanswered, so no client can hold the stop by
+asking again. The listener is closed through `net.Server`'s own `close`, because
+`http.Server`'s also drops connections it considers idle, and an answer handed over but still
+being downloaded counts as idle there. The process then ends once its work runs out rather
+than by an explicit exit, so a send whose client already hung up still reaches its recorded
+outcome.
+
+`mcp:http` runs as `node --import tsx`, unlike the other commands, because the `tsx` CLI stands
+between the signal and the process and kills one that has not reacted within a few dozen
+milliseconds. SQLite calls are synchronous, so a slow query or a wait for the write lock keeps
+the process from reacting for longer than that, and a send Discord had already accepted would
+die with no recorded outcome.
 
 ## Ingestion design
 
@@ -986,8 +1043,9 @@ is silence, and silence is exactly what the quiet derivation reads.
   authors-edit.spec.ts`), one test per file. `tests/run-e2e.ts` deletes the E2E database
   file, migrates it, seeds it **once per run** through the real ingestion business
   functions (a scripted fake gateway feed — no network), then runs every spec against that
-  one store and finishes with the coverage gate. Each spec spawns the real MCP server over
-  stdio and drives it with the real MCP SDK client. Discord REST calls are not mocked: the
+  one store and finishes with the coverage gate. Each spec spawns the real MCP server — over
+  stdio, or `pnpm run mcp:http` when the spec is about serving over HTTP — and drives it with
+  the real MCP SDK client. Discord REST calls are not mocked: the
   harness starts a local HTTP double on `127.0.0.1` and spawns the server with
   `DISCORD_API_BASE_URL` pointing at it, so the real `discord.js` REST client makes a real
   request the spec can assert on — or the double refuses it with a 403 to exercise the
