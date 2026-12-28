@@ -21,6 +21,7 @@ import {
   PermissionFlagsBits,
   ReactionType,
   Routes,
+  SnowflakeUtil,
   Status,
   type WebSocketShard,
 } from 'discord.js'
@@ -39,6 +40,7 @@ import {
 import {
   backfillChannel,
   backfillIngestedChannels,
+  recordGatewayConnection,
   runChannelBackfill,
 } from '~/business/ingestion.server'
 import { env } from '~/env.server'
@@ -46,7 +48,10 @@ import { newId } from '~/framework/db.server'
 import { makeJob, makeSchedulerRunner } from '~/framework/scheduler.server'
 import { createChannel, createMessage } from '~/test/fixtures'
 import { afterEach, db, describe, expect, it, vi } from '~/test/prelude'
-import { waitForTheStoreClockToTick } from '~/test/store-clock'
+import {
+  atADistinctInstant,
+  waitForTheStoreClockToTick,
+} from '~/test/store-clock'
 import {
   type ObservedChannel,
   type ObservedMessage,
@@ -1299,6 +1304,12 @@ async function serverHolding(
 type RecordedConnection = Awaited<ReturnType<typeof handleGatewayConnected>>
 type RecordedDrop = Awaited<ReturnType<typeof handleGatewayDisconnected>>
 
+async function connectAtADistinctInstant() {
+  await atADistinctInstant(() =>
+    fromSuccess(recordGatewayConnection)({}, ownerContext())
+  )
+}
+
 async function handHeldClock() {
   const prepare = vi.spyOn(Database.prototype, 'prepare')
 
@@ -1364,7 +1375,9 @@ async function daemonOnAScriptedLink() {
           attachments: [],
           author: { discordUserId: '1', displayName: 'Ada', username: 'ada' },
           content: `message ${id}`,
-          discordCreatedAt: '2026-07-30T11:00:00.000Z',
+          discordCreatedAt: new Date(
+            SnowflakeUtil.timestampFrom(id)
+          ).toISOString(),
           discordMessageId: id,
           embeds: [],
           mentionedDiscordUserIds: [],
@@ -1523,9 +1536,13 @@ describe('registerGatewayListeners', () => {
 
     registerGatewayListeners(client, quietDiscord)
 
+    await connectAtADistinctInstant()
+
     const [drop] = await fire(handlers, Events.ShardReconnecting, 0)
 
-    if (!drop) throw new Error('expected the drop to be recorded')
+    if (drop?.outcome !== 'recorded') {
+      throw new Error('expected the drop to be recorded')
+    }
 
     expect(
       await db()
@@ -1545,6 +1562,8 @@ describe('registerGatewayListeners', () => {
 
     registerGatewayListeners(client, quietDiscord)
 
+    await connectAtADistinctInstant()
+
     const [drop] = await fire(
       handlers,
       Events.ShardDisconnect,
@@ -1552,7 +1571,9 @@ describe('registerGatewayListeners', () => {
       0
     )
 
-    if (!drop) throw new Error('expected the drop to be recorded')
+    if (drop?.outcome !== 'recorded') {
+      throw new Error('expected the drop to be recorded')
+    }
 
     expect(
       await db()
@@ -1564,19 +1585,24 @@ describe('registerGatewayListeners', () => {
   })
 
   it('records a drop once, as the moment the link was lost, however many attempts to reconnect fail', async () => {
+    const clock = await handHeldClock()
     const daemon = await daemonOnAScriptedLink()
 
     await daemon.comeOnline()
+    clock.tick()
     await daemon.loseTheLink()
 
     const lost = await daemon.disconnections()
 
     for (let attempt = 0; attempt < 50; attempt += 1) {
+      clock.tick()
       await daemon.loseTheLink()
     }
 
     expect(lost).toHaveLength(1)
     expect(await daemon.disconnections()).toEqual(lost)
+
+    await clock.giveBack()
   })
 
   it.each([
@@ -1588,20 +1614,27 @@ describe('registerGatewayListeners', () => {
   ])(
     'adds nothing when $ending while the link is already lost',
     async ({ code }) => {
+      const clock = await handHeldClock()
       const daemon = await daemonOnAScriptedLink()
 
       await daemon.comeOnline()
+      clock.tick()
       await daemon.loseTheLink()
       await daemon.loseTheLink(code)
       expect(await daemon.disconnections()).toHaveLength(1)
 
+      clock.tick()
       await daemon.resume()
+      clock.tick()
       await daemon.loseTheLink(code)
       expect(await daemon.disconnections()).toHaveLength(2)
+
+      await clock.giveBack()
     }
   )
 
   it('records the next drop once the bot is back, whether it resumed or identified again', async () => {
+    const clock = await handHeldClock()
     const daemon = await daemonOnAScriptedLink()
     const identifyAgain = async () => {
       await daemon.identify()
@@ -1615,12 +1648,17 @@ describe('registerGatewayListeners', () => {
       identifyAgain,
       daemon.resume,
     ].entries()) {
+      clock.tick()
       await daemon.loseTheLink()
+      clock.tick()
       await daemon.loseTheLink()
       expect(await daemon.disconnections()).toHaveLength(earlierDrops + 1)
 
+      clock.tick()
       await comeBack()
     }
+
+    await clock.giveBack()
   })
 
   it.each([
@@ -1645,69 +1683,85 @@ describe('registerGatewayListeners', () => {
     }
   )
 
-  it('records the next drop when the link comes back before the last one is stored', async () => {
+  it('records a drop that comes before the connection it ends is stored', async () => {
     const clock = await handHeldClock()
     const daemon = await daemonOnAScriptedLink()
 
     await daemon.comeOnline()
-    await Promise.all([daemon.loseTheLink(), daemon.resume()])
+    clock.tick()
     await daemon.loseTheLink()
+    clock.tick()
+    await Promise.all([daemon.resume(), daemon.loseTheLink()])
 
     expect(await daemon.disconnections()).toHaveLength(2)
 
     await clock.giveBack()
   })
 
-  it('records a drop that comes before the connection it ends is stored', async () => {
-    const daemon = await daemonOnAScriptedLink()
+  it('records one drop for a daemon that cannot get through after the last one was killed, and the next one once it has', async () => {
+    const clock = await handHeldClock()
+    const killed = await daemonOnAScriptedLink()
 
-    await daemon.comeOnline()
-    await daemon.loseTheLink()
-    await Promise.all([daemon.resume(), daemon.loseTheLink()])
-
-    expect(await daemon.disconnections()).toHaveLength(2)
-  })
-
-  it('records one drop for a daemon that has not got through yet, and the next one once it has', async () => {
-    const daemon = await daemonOnAScriptedLink()
-
-    await daemon.logIn()
-    await daemon.loseTheLink()
-    await daemon.loseTheLink()
-    expect(await daemon.disconnections()).toHaveLength(1)
-
-    await daemon.identify()
-    await daemon.receiveTheServer()
-    await daemon.loseTheLink()
-    expect(await daemon.disconnections()).toHaveLength(2)
-  })
-
-  it('records a drop of its own after a restart, whatever the last daemon recorded', async () => {
-    const stopped = await daemonOnAScriptedLink()
-
-    await stopped.comeOnline()
-    await stopped.loseTheLink()
+    await killed.comeOnline()
+    clock.tick()
 
     const restarted = await daemonOnAScriptedLink()
 
     await restarted.logIn()
     await restarted.loseTheLink()
+    clock.tick()
+    await restarted.loseTheLink()
+    expect(await restarted.disconnections()).toHaveLength(1)
+
+    clock.tick()
+    await restarted.identify()
+    await restarted.receiveTheServer()
+    clock.tick()
+    await restarted.loseTheLink()
+    expect(await restarted.disconnections()).toHaveLength(2)
+
+    await clock.giveBack()
+  })
+
+  it('leaves lastDisconnectedAt at the moment the link was lost when the daemon starts again during the drop', async () => {
+    const clock = await handHeldClock()
+    const stopped = await daemonOnAScriptedLink()
+
+    await stopped.comeOnline()
+    clock.tick()
+    await stopped.loseTheLink()
+
+    const [lost] = await stopped.disconnections()
+
+    clock.tick()
+
+    const restarted = await daemonOnAScriptedLink()
+
+    await restarted.logIn()
+    await restarted.loseTheLink()
+    clock.tick()
     await restarted.loseTheLink()
 
-    expect(await restarted.disconnections()).toHaveLength(1)
+    const { ingestion } = await fromSuccess(readIngestionStatus)(
+      {},
+      ownerContext()
+    )
+
+    expect(await restarted.disconnections()).toEqual([])
+    expect(ingestion.gateway.lastDisconnectedAt).toBe(lost.createdAt)
+
+    await clock.giveBack()
   })
 
   it('does not take a drop the store refused for a recorded one', async () => {
-    const handlers = new Map<
-      string,
-      GatewayHandler<RecordedDrop | undefined>[]
-    >()
+    const handlers = new Map<string, GatewayHandler<RecordedDrop>[]>()
     const client = fakeGatewayClient({
       fetchActiveThreads: async () => ({ threads: new Collection() }),
       handlers,
     })
 
     stoppableDaemon()
+    await connectAtADistinctInstant()
     registerGatewayListeners(client, quietDiscord)
 
     await whileTheStoreRefuses('gateway_disconnections', async () => {
@@ -1720,7 +1774,7 @@ describe('registerGatewayListeners', () => {
       expect.objectContaining({ outcome: 'recorded' }),
     ])
     expect(await fire(handlers, Events.ShardReconnecting, 0)).toEqual([
-      undefined,
+      { outcome: 'skipped', reason: 'drop_is_already_recorded' },
     ])
   })
 
@@ -1769,6 +1823,63 @@ describe('registerGatewayListeners', () => {
       await clock.giveBack()
     }
   )
+
+  it('brings back what the bot missed after resuming on a clock that had run ahead', async () => {
+    const clock = await handHeldClock()
+    const daemon = await daemonOnAScriptedLink()
+
+    await daemon.comeOnline()
+    clock.tick()
+    await daemon.catchUp()
+    clock.stepBack(60)
+    await daemon.loseTheLink()
+    await daemon.resume()
+    clock.tick(50)
+    await daemon.loseTheLink()
+    daemon.postUnheard()
+
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      clock.tick()
+      await daemon.loseTheLink()
+    }
+
+    await daemon.identify()
+    await daemon.postLive()
+    clock.tick()
+    await daemon.receiveTheServer()
+    await daemon.catchUp()
+
+    expect(await daemon.missedMessages()).toEqual([])
+
+    await clock.giveBack()
+  })
+
+  it('brings back what the bot missed when the clock steps back while the drop waits to be stored', async () => {
+    const clock = await handHeldClock()
+    const daemon = await daemonOnAScriptedLink()
+
+    await daemon.comeOnline()
+    clock.tick()
+    await daemon.catchUp()
+    clock.tick(10)
+
+    const losingTheLink = daemon.loseTheLink()
+
+    clock.tick(5)
+    await losingTheLink
+    clock.stepBack(3)
+    daemon.postUnheard()
+    await daemon.loseTheLink()
+    await daemon.identify()
+    await daemon.postLive()
+    clock.tick()
+    await daemon.receiveTheServer()
+    await daemon.catchUp()
+
+    expect(await daemon.missedMessages()).toEqual([])
+
+    await clock.giveBack()
+  })
 
   it('brings back what the bot missed on both sides of a link that dropped before the shard was ready', async () => {
     const clock = await handHeldClock()
@@ -1852,6 +1963,7 @@ describe('registerGatewayListeners', () => {
         storedWhenItStopped.push(isSafelyStored(live.id))
       )
 
+      await connectAtADistinctInstant()
       registerGatewayListeners(client, quietDiscord)
 
       await whileTheStoreRefuses(table, async () => {
@@ -4059,12 +4171,18 @@ describe('startGatewayHeartbeat', () => {
 
 describe('handleGatewayDisconnected', () => {
   it('records that the bot lost its link to Discord', async () => {
-    const { gatewayDisconnectionId } = await handleGatewayDisconnected()
+    await connectAtADistinctInstant()
+
+    const drop = await handleGatewayDisconnected()
+
+    if (drop.outcome !== 'recorded') {
+      throw new Error('expected the drop to be recorded')
+    }
 
     const disconnections = await db()
       .selectFrom('gatewayDisconnections')
       .selectAll()
-      .where('id', '=', gatewayDisconnectionId)
+      .where('id', '=', drop.gatewayDisconnectionId)
       .execute()
 
     expect(disconnections).toHaveLength(1)
@@ -4073,6 +4191,7 @@ describe('handleGatewayDisconnected', () => {
   it('stops the daemon when the store refuses the drop', async () => {
     const daemon = stoppableDaemon()
 
+    await connectAtADistinctInstant()
     await whileTheStoreRefuses('gateway_disconnections', async () => {
       await expect(handleGatewayDisconnected()).rejects.toThrow(daemonStopped)
     })

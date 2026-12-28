@@ -58,6 +58,8 @@ const observedAuthorSchema = z.object({
   username: z.string().min(1),
 })
 
+const nowInstant = sql<string>`strftime('%Y-%m-%dT%H:%M:%fZ','now')`
+
 const observedChannelSchema = z.object({
   category: z.string().optional(),
   discordChannelId: z.string().min(1),
@@ -670,15 +672,38 @@ const recordGatewayConnection = applySchema(
   return { gatewayConnectionId: connection.id, outcome: 'recorded' as const }
 })
 
+function disconnectionsSinceTheNewestConnection() {
+  const newestConnection = db()
+    .selectFrom('gatewayConnections')
+    .select(({ fn }) => fn.max('gatewayConnections.createdAt').as('at'))
+
+  return db()
+    .selectFrom('gatewayDisconnections')
+    .select('gatewayDisconnections.id')
+    .where('gatewayDisconnections.createdAt', '>', ({ fn, val }) =>
+      fn.coalesce(newestConnection, val(''))
+    )
+    .where('gatewayDisconnections.createdAt', '<=', nowInstant)
+}
+
 const recordGatewayDisconnection = applySchema(
   recordGatewayDisconnectionSchema,
   ingestionContextSchema
 )(async () => {
   const disconnection = await db()
     .insertInto('gatewayDisconnections')
-    .values({ id: newId() })
+    .columns(['id'])
+    .expression(
+      db()
+        .selectNoFrom(({ val }) => val(newId()).as('id'))
+        .where(({ exists, not }) =>
+          not(exists(disconnectionsSinceTheNewestConnection()))
+        )
+    )
     .returning('id')
-    .executeTakeFirstOrThrow()
+    .executeTakeFirst()
+
+  if (!disconnection) return skipped('drop_is_already_recorded')
 
   return {
     gatewayDisconnectionId: disconnection.id,

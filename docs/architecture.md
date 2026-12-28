@@ -432,13 +432,14 @@ skip-reason enum; no shared framework, no shared enums:
   up and not merely that the process is: a daemon that cannot get back to Discord stops
   beating and goes quiet on the same threshold, exactly as one that was killed does,
   whether it keeps trying or Discord closed its shard for good. A disconnection is never a
-  sign of life: a daemon started during an outage records one when its first attempt fails,
-  so counting them would read a bot that never got through as `receiving`. Each drop is
-  recorded once, however many attempts to reconnect fail, so `lastDisconnectedAt` is when
-  the link was lost, or when that first attempt failed. A daemon that was killed records
-  none. The same ready path also appends `gateway_identifications`, which bot user the shard
-  authenticated as — not a telemetry family at all, since there is no request and no
-  outcome, just a fact about the deployment that `mentions_list` and `activity_since` read.
+  sign of life: a daemon that was killed and cannot get through when it starts again records
+  one when its first attempt fails, so counting them would read an outage as `receiving`.
+  Each drop is recorded once, however many attempts to reconnect fail and however often the
+  daemon starts again meanwhile, so `lastDisconnectedAt` is when the link was lost, or when
+  that first attempt failed. A daemon that was killed records none. The same ready path also
+  appends `gateway_identifications`, which bot user the shard authenticated as — not a
+  telemetry family at all, since there is no request and no outcome, just a fact about the
+  deployment that `mentions_list` and `activity_since` read.
 - `message_fetch_requests` / `message_fetch_retrievals` / `message_fetch_failures` (with a
   `kind` of `gone`, `rejected` or `unreachable`) / `message_fetch_skips` (with a `reason`
   of `message_deleted`) — `messages_fetch` reading one message live. The family carries no
@@ -715,21 +716,24 @@ the link closes it too and therefore already arrives as one of those two, and an
 that leaves the link standing is not a drop at all.
 
 discord.js raises `shardReconnecting` again for every attempt that fails, about twice a
-second when connections are refused. Only the first event after a connection is recorded;
-the rest, and a shutdown while the link is already down, add nothing until `shardReady` or
-`shardResume`. A gap may have no other mark than that first row, so the rule errs towards an
-extra row and never towards a missing one:
+second when connections are refused. Only the first event after a connection is recorded: the
+insert in `recordGatewayDisconnection` adds nothing while the store holds a disconnection
+later than the newest connection and not later than now. The other attempts, a shutdown while
+the link is already down and a daemon that starts again during the drop all leave that row
+where it is. A gap may have no other mark, so both bounds err towards an extra row:
 
-- **The daemon remembers the drop; the store is not asked.** A clock set back during a drop
-  dates the next connection before the drop it ended. The store would then take the next
-  drop for one already recorded. The memory is cleared by the connection event itself, before
-  the connection is stored, and a daemon that starts again remembers nothing, so its first
-  failed attempt gets a row of its own.
-- **A drop counts as recorded only once its row is stored,** and only while the clock places
-  that row between the connection it ended and now. A clock set back before a drop dates the
-  row before that connection, where it marks nothing. One set back during a drop leaves the
-  row dated after messages that came later. The attempts that follow are then recorded too,
-  until one lands in between.
+- **Later than the newest connection.** A row in the same millisecond may belong to the drop
+  that connection ended. The newest connection is the one with the latest `created_at`, not
+  the last one stored: after a clock that ran ahead is corrected, a drop dated before that
+  connection marks nothing, so every attempt is recorded until one is dated after it.
+- **Not later than now.** A clock set back during a drop leaves the row dated after messages
+  that arrive later, so the next attempt gets a row too.
+- **What this cannot see.** A backfill can start while the link is down. If the clock is then
+  set back and the bot reconnects, the connection can be dated after the row and before that
+  backfill, and nothing marks the gap. A second step back can also date the next drop before
+  the connection it ends. A row for every attempt happened to mark both, although it cannot
+  mark every gap around such a step either. While the clock never steps back, the first row is
+  enough.
 
 ### Only channels that hold messages are stored
 

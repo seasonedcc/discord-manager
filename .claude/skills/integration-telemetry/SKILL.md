@@ -98,7 +98,7 @@ A progress reading needs a true denominator. A backfill has one — each channel
 
 Roll those counts up worst-first — failed, then stalled, skipped, pending, delivered — into the single reading the owner sees. An operation with no denominator gets no progress reading and no invented one.
 
-A stream the product only receives from gets an honest last-seen instead: the gateway reading is `receiving`, `quiet`, or `never`, derived from the newest sign of life — the later of the newest `gateway_connections` and `gateway_heartbeats` rows — against the named threshold. A disconnection is never one: a daemon started during an outage records one when its first attempt fails, so a reading that counted them would call a bot that never got through live.
+A stream the product only receives from gets an honest last-seen instead: the gateway reading is `receiving`, `quiet`, or `never`, derived from the newest sign of life — the later of the newest `gateway_connections` and `gateway_heartbeats` rows — against the named threshold. A disconnection is never one: a daemon that was killed and cannot get through when it starts again records one when its first attempt fails, so a reading that counted them would call an outage live.
 
 ## Retry only what is safe to re-run
 

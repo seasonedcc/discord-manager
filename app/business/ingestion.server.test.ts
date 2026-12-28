@@ -1810,21 +1810,36 @@ describe('recordGatewayConnection', () => {
 })
 
 describe('recordGatewayDisconnection', () => {
-  it('records that the bot lost its link to Discord', async () => {
-    const guild = await createGuild()
+  it('records that the bot lost its link to Discord once, until it connects again', async () => {
+    const context = ownerContextFor(await createGuild())
+    const startedAt = newId()
+    const loseTheLink = () =>
+      atADistinctInstant(() =>
+        fromSuccess(recordGatewayDisconnection)({}, context)
+      )
 
-    const result = await fromSuccess(recordGatewayDisconnection)(
-      {},
-      ownerContextFor(guild)
+    await connectGateway(context)
+    const first = await loseTheLink()
+    const whileLost = await loseTheLink()
+    await connectGateway(context)
+    const second = await loseTheLink()
+
+    expect(whileLost).toEqual({
+      outcome: 'skipped',
+      reason: 'drop_is_already_recorded',
+    })
+    expect(
+      await db()
+        .selectFrom('gatewayDisconnections')
+        .select('id')
+        .where('id', '>', startedAt)
+        .orderBy('id')
+        .execute()
+    ).toEqual(
+      [first, second].map((drop) => ({
+        id: drop.outcome === 'recorded' && drop.gatewayDisconnectionId,
+      }))
     )
-
-    const disconnections = await db()
-      .selectFrom('gatewayDisconnections')
-      .selectAll()
-      .where('id', '=', result.gatewayDisconnectionId)
-      .execute()
-
-    expect(disconnections).toHaveLength(1)
   })
 })
 
@@ -3576,9 +3591,11 @@ async function connectGateway(context: OwnerContext) {
 }
 
 async function dropGateway(context: OwnerContext) {
-  await atADistinctInstant(() =>
+  const { outcome } = await atADistinctInstant(() =>
     fromSuccess(recordGatewayDisconnection)({}, context)
   )
+
+  expect(outcome).toBe('recorded')
 }
 
 async function hearLive(
