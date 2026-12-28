@@ -41,7 +41,11 @@ const backfillChannel = makeJob('backfillChannel', async ({ channelId }) => { â€
 Every `makeJob` and `makeCronJob` goes into the `jobs` array in `app/business/jobs.server.ts`:
 
 ```typescript
-const jobs: RegisteredJob[] = [backfillChannel, backfillIngestedChannels]
+const jobs: RegisteredJob[] = [
+  backfillChannel,
+  backfillIngestedChannels,
+  recordRemovalsOfGoneThreads,
+]
 ```
 
 Forgetting fails in two different ways, and one of them is silent.
@@ -134,7 +138,7 @@ Load `testing` for the surrounding conventions, and its Virtual time section bef
 **The handler**: call `run` directly with the payload. There is no helpers argument; `JobRun<Payload>` takes the payload alone.
 
 ```typescript
-await backfillIngestedChannels.run({ fetchChannelHistory: history.fetchChannelHistory, fetchLastMessageIds })
+await backfillIngestedChannels.run({ fetchChannelHistory: history.fetchChannelHistory, fetchLastMessageIds, isChannelGone })
 ```
 
 **That something enqueues**: spy on the job's `enqueue`. It returns `void`, so stub it with an implementation, not a resolved value, and restore it afterwards.
@@ -142,9 +146,9 @@ await backfillIngestedChannels.run({ fetchChannelHistory: history.fetchChannelHi
 ```typescript
 const enqueue = vi.spyOn(backfillChannel, 'enqueue').mockImplementation(() => {})
 
-await backfillIngestedChannels.run({ fetchChannelHistory: history.fetchChannelHistory, fetchLastMessageIds })
+await backfillIngestedChannels.run({ fetchChannelHistory: history.fetchChannelHistory, fetchLastMessageIds, isChannelGone })
 
-expect(enqueue).toHaveBeenCalledWith({ channelId: channel.id, fetchChannelHistory: history.fetchChannelHistory })
+expect(enqueue).toHaveBeenCalledWith({ channelId: channel.id, fetchChannelHistory: history.fetchChannelHistory, isChannelGone })
 ```
 
 **That a failure is recorded and re-thrown**: assert both halves, because either one alone passes a broken job. A composable returns a failed `Result` rather than throwing, so assert on `result.success` and its errors; a plain job function is asserted with `rejects.toThrow`. Then read the failure table and assert exactly one row, and no completion row beside it â€” `records exactly one failure and lets the error reach the scheduler` in `app/business/ingestion.server.test.ts` is the model.

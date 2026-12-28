@@ -11,7 +11,10 @@ import {
   addBookmarkByLink,
   listBookmarkReasons,
 } from '~/business/bookmarks.server'
-import type { FetchChannelHistory } from '~/business/ingestion.common'
+import {
+  ChannelHistoryRefusedError,
+  type FetchChannelHistory,
+} from '~/business/ingestion.common'
 import {
   recordChannelArchiving,
   type recordChannelArchivingSchema,
@@ -286,6 +289,12 @@ const engineering = await observeChannel({
   position: 1,
   topic: 'Where the product gets built',
 })
+const leadership = await observeChannel({
+  category: 'Company',
+  name: 'leadership',
+  position: 2,
+  topic: 'Where the leads settle things between themselves',
+})
 
 await postMessage({
   author: maya,
@@ -451,7 +460,15 @@ await fromSuccess(recordChannelArchiving)(
   context
 )
 
-const discordHasNothingNewerThanTheStore: FetchChannelHistory = async () => []
+const discordKeepsLeadershipFromTheBot: FetchChannelHistory = async ({
+  discordChannelId,
+}) => {
+  if (discordChannelId === leadership.discordChannelId) {
+    throw new ChannelHistoryRefusedError('Missing Access')
+  }
+
+  return []
+}
 
 const firstSweep = await fromSuccess(runBackfillSweep)(
   {
@@ -464,7 +481,7 @@ for (const channelId of firstSweep.channelIds) {
   await fromSuccess(runChannelBackfill)(
     {
       channelId,
-      fetchChannelHistory: discordHasNothingNewerThanTheStore,
+      fetchChannelHistory: discordKeepsLeadershipFromTheBot,
     } satisfies z.input<typeof runChannelBackfillSchema>,
     context
   )
@@ -525,5 +542,5 @@ await fromSuccess(
 await db().destroy()
 
 console.log(
-  `Seeded a development server: two channels, an archived thread, ten messages — one of them an alert that says everything in an embed and carries a screenshot — one mention of you that you answered with a 👍 rather than words, one reply that pinged you without naming you and one whose sender switched the ping off, both saying which message they answer, one post from your own bot that two people answered — a reply that pinged it and a question that named it, both waiting in mentions_list alongside your own — reactions on two messages including a custom one and one a teammate took back, two bookmarks — one captured with the 🔖 reaction that still shows on the message and still sitting in Inbox, one filed under Answer later — one send Discord refused, one live fetch of that alert already recorded, and a finished check for missed messages with a history backfill on every channel, so ingestion_status reads as a bot that is connected and caught up. Start the MCP server with pnpm run mcp, ask your assistant to catch up on #engineering, and read messages_send_status for request ${refusedSend.send.requestId} to see the guarded retry it offers. Leave messages_fetch, roles_list and channels_access out of the tour: they go to Discord live, so they only answer against a real server with real credentials.`
+  `Seeded a development server: three channels, an archived thread, ten messages — one of them an alert that says everything in an embed and carries a screenshot — one mention of you that you answered with a 👍 rather than words, one reply that pinged you without naming you and one whose sender switched the ping off, both saying which message they answer, one post from your own bot that two people answered — a reply that pinged it and a question that named it, both waiting in mentions_list alongside your own — reactions on two messages including a custom one and one a teammate took back, two bookmarks — one captured with the 🔖 reaction that still shows on the message and still sitting in Inbox, one filed under Answer later — one send Discord refused, one live fetch of that alert already recorded, and a finished check for missed messages with a history backfill on every channel except #leadership, which Discord does not let the bot read, so ingestion_status reads as a bot that is connected and caught up everywhere else and names that one as unavailable. Start the MCP server with pnpm run mcp, ask your assistant to catch up on #engineering, and read messages_send_status for request ${refusedSend.send.requestId} to see the guarded retry it offers. Leave messages_fetch, roles_list and channels_access out of the tour: they go to Discord live, so they only answer against a real server with real credentials.`
 )

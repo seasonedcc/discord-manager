@@ -35,6 +35,11 @@ const parityExemptions: ParityExemption[] = [
       'Tells the daemon which channels its backfill sweep may visit, and which to visit when Discord will not say what is new. The owner-facing channel listing is channels_list.',
   },
   {
+    functionName: 'ingestion.listRefusedArchivedThreads',
+    reason:
+      'Tells the daemon which archived threads its backfill sweep leaves out because Discord refused them, so it can look up whether they still exist. The owner reads the threads the bot may not read through ingestion_status.',
+  },
+  {
     functionName: 'ingestion.reconcileThreadArchivings',
     reason:
       'Reconciles the archived state of every known thread against the list Discord hands the daemon on reconnect. The owner reads the resulting flag through channels_list.',
@@ -48,6 +53,11 @@ const parityExemptions: ParityExemption[] = [
     functionName: 'ingestion.recordChannelRemoval',
     reason:
       'Records that a channel left the view of the bot, called by the gateway daemon on a Discord channel event.',
+  },
+  {
+    functionName: 'ingestion.recordChannelRemovalIfGone',
+    reason:
+      'Asks Discord whether a channel it refused still exists, using a REST lookup only the daemon can supply, and records the removal of one that does not. The owner sees the channel leave channels_list and ingestion_status.',
   },
   {
     functionName: 'ingestion.recordChannelSnapshot',
@@ -123,6 +133,11 @@ const parityExemptions: ParityExemption[] = [
     functionName: 'ingestion.recordOwnerBookmarkReactionRemoval',
     reason:
       'Turns an un-reaction in Discord into a bookmark removal, called by the daemon on a reaction event. Clearing a bookmark from an assistant is bookmarks_resolve.',
+  },
+  {
+    functionName: 'ingestion.recordRemovalsOfGoneThreads',
+    reason:
+      'A scheduler job the ingest daemon enqueues after a sweep, asking Discord about one refused archived thread at a time. The owner sees each deleted thread leave channels_list and ingestion_status.',
   },
   {
     functionName: 'ingestion.runBackfillSweep',

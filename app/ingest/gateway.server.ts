@@ -2,6 +2,7 @@ import type { Result } from 'composable-functions'
 import type {
   Client,
   Emoji,
+  GatewayThreadDeleteDispatchData,
   GuildBasedChannel,
   Message,
   MessageReaction,
@@ -10,6 +11,7 @@ import type {
 import {
   DiscordAPIError,
   Events,
+  GatewayDispatchEvents,
   MessageFlags,
   MessageType,
   RESTJSONErrorCodes,
@@ -21,6 +23,7 @@ import {
   ChannelHistoryRefusedError,
   type FetchChannelHistory,
   type FetchLastMessageIds,
+  type IsChannelGone,
   gatewayHeartbeatIntervalMinutes,
 } from '~/business/ingestion.common'
 import {
@@ -240,7 +243,9 @@ async function handleChannelSnapshot(channel: ObservedChannel) {
   return snapshot
 }
 
-async function handleChannelRemoval(channel: ObservedChannel) {
+async function handleChannelRemoval(
+  channel: Pick<ObservedChannel, 'discordChannelId' | 'discordGuildId'>
+) {
   if (!belongsToTheOwnersGuild(channel.discordGuildId)) return
 
   return await recordChannelRemoval(
@@ -323,12 +328,14 @@ async function handleGatewayConnected({
   fetchActiveThreadDiscordChannelIds,
   fetchChannelHistory,
   fetchLastMessageIds,
+  isChannelGone,
   observeChannels,
 }: {
   botDiscordUserId?: string
   fetchActiveThreadDiscordChannelIds: () => Promise<string[] | undefined>
   fetchChannelHistory: FetchChannelHistory
   fetchLastMessageIds: FetchLastMessageIds
+  isChannelGone: IsChannelGone
   observeChannels: () => ObservedChannel[]
 }) {
   const connection = await recordedOrStopTheDaemon(
@@ -352,7 +359,11 @@ async function handleGatewayConnected({
     )
   }
 
-  backfillIngestedChannels.enqueue({ fetchChannelHistory, fetchLastMessageIds })
+  backfillIngestedChannels.enqueue({
+    fetchChannelHistory,
+    fetchLastMessageIds,
+    isChannelGone,
+  })
 
   return connection
 }
@@ -464,6 +475,25 @@ function makeLastMessageIdsFetcher(client: Client): FetchLastMessageIds {
   }
 }
 
+function makeChannelGoneChecker(client: Client): IsChannelGone {
+  return async (discordChannelId) => {
+    try {
+      await client.channels.fetch(discordChannelId, { force: true })
+
+      return false
+    } catch (error) {
+      if (
+        error instanceof DiscordAPIError &&
+        error.code === RESTJSONErrorCodes.UnknownChannel
+      ) {
+        return true
+      }
+
+      throw error
+    }
+  }
+}
+
 function observeChannel(channel: GuildBasedChannel): ObservedChannel {
   return {
     archived:
@@ -509,9 +539,11 @@ function registerGatewayListeners(
   {
     fetchChannelHistory,
     fetchLastMessageIds,
+    isChannelGone,
   }: {
     fetchChannelHistory: FetchChannelHistory
     fetchLastMessageIds: FetchLastMessageIds
+    isChannelGone: IsChannelGone
   }
 ) {
   async function reconnect() {
@@ -521,6 +553,7 @@ function registerGatewayListeners(
         fetchActiveThreadDiscordChannelIds(client),
       fetchChannelHistory,
       fetchLastMessageIds,
+      isChannelGone,
       observeChannels: () => observableChannels(client),
     })
   }
@@ -642,9 +675,15 @@ function registerGatewayListeners(
     await handleChannelSnapshot(observeChannel(newThread))
   })
 
-  client.on(Events.ThreadDelete, async (thread) => {
-    await handleChannelRemoval(observeChannel(thread))
-  })
+  client.ws.on(
+    GatewayDispatchEvents.ThreadDelete,
+    async (thread: GatewayThreadDeleteDispatchData) => {
+      await handleChannelRemoval({
+        discordChannelId: thread.id,
+        discordGuildId: thread.guild_id,
+      })
+    }
+  )
 }
 
 export {
@@ -660,6 +699,7 @@ export {
   handleReactionAdded,
   handleReactionRemoved,
   handleReactionsCleared,
+  makeChannelGoneChecker,
   makeChannelHistoryFetcher,
   makeLastMessageIdsFetcher,
   observeAttachments,

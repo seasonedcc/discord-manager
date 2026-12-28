@@ -5,9 +5,11 @@ type BackfillStatus =
   | 'completed'
   | 'failed'
   | 'never'
+  | 'nothingReadable'
   | 'reactionsUnread'
   | 'running'
   | 'stalled'
+  | 'unavailable'
 
 type IngestionGuidance = {
   summary: string
@@ -22,18 +24,24 @@ const backfillStatusCopy = {
   },
   failed: {
     summary:
-      'A channel backfill stopped on an error, so part of the history is missing.',
+      'A channel backfill stopped on an error, so part of the history may be missing.',
     nextAction:
-      'Give the bot View Channel and Read Message History in the channels listed under failedChannelNames, post a message in any of them that is an archived thread, then restart the ingest daemon with pnpm run ingest. The bot catches up on an archived thread it could not read at the next reconnect after somebody posts there.',
+      'Restart the ingest daemon with pnpm run ingest: it tries the channels listed under failedChannelNames again when it connects. If it has to give up on one, it prints the error that stopped it.',
   },
   never: {
     summary: 'No channel history has been backfilled in this server yet.',
     nextAction:
       'Run the ingest daemon with pnpm run ingest — it backfills every channel it can read on startup.',
   },
+  nothingReadable: {
+    summary:
+      'The last time the bot tried, Discord did not let it read a single channel or thread, so no history is arriving and new messages may be missing too. Whatever was saved before is still in the store.',
+    nextAction:
+      'Ask a server admin to give the bot View Channel and Read Message History in the channels you want it to read, and to add it to any that is a private thread. The ingest daemon tries every active channel again the next time it connects, so restart it with pnpm run ingest to try at once. An archived thread is active again once somebody posts in it.',
+  },
   reactionsUnread: {
     summary:
-      'Every channel the bot has visited finished pulling its history, and Discord would not list who reacted to some of the messages it stored.',
+      'Every channel Discord let the bot read finished pulling its history, and Discord would not list who reacted to some of the messages the bot stored.',
     nextAction:
       'Read one of those messages with messages_fetch when its reactions matter — the backfill walks forward and never goes back for them. Check the bot has Read Message History in the channels listed under reactionsUnreadChannelNames so the next history it pulls arrives with them.',
   },
@@ -47,6 +55,12 @@ const backfillStatusCopy = {
       'A channel backfill stopped without finishing and without failing.',
     nextAction:
       'Restart the ingest daemon with pnpm run ingest to pick that history up again.',
+  },
+  unavailable: {
+    summary:
+      'Discord did not let the bot read the channels listed under unavailableChannelNames the last time it tried. That is usually a permission somebody set, not a backfill that broke. Every other channel finished pulling its history, and whatever was saved from the unavailable ones before is still in the store.',
+    nextAction:
+      'Nothing to fix unless you expected the bot to read those channels. If you did, ask a server admin to give the bot View Channel and Read Message History there, and to add it to any that is a private thread. The ingest daemon tries again the next time it connects. An archived thread needs one more step before that: once the bot has access, somebody has to post in it.',
   },
 } satisfies Record<BackfillStatus, IngestionGuidance>
 
