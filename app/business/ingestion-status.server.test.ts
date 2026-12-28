@@ -4,7 +4,10 @@ import {
   backfillStatusCopy,
   gatewayActivityCopy,
 } from '~/business/ingestion-status.common'
-import { readIngestionStatus } from '~/business/ingestion-status.server'
+import {
+  readGatewayActivity,
+  readIngestionStatus,
+} from '~/business/ingestion-status.server'
 import { backfillStallThresholdMinutes } from '~/business/ingestion.common'
 import { newId } from '~/framework/db.server'
 import {
@@ -29,6 +32,37 @@ async function startBackfillRun(
     .returningAll()
     .executeTakeFirstOrThrow()
 }
+
+describe('readGatewayActivity', () => {
+  it('refuses a context that cannot read messages', async () => {
+    const result = await readGatewayActivity(
+      {},
+      { ...(await ownerContext()), canReadMessages: false }
+    )
+
+    expect(result.success).toBe(false)
+    if (result.success) throw new Error('expected a failure')
+    expect(isContextError(result.errors[0])).toBe(true)
+  })
+
+  it('reads the same gateway activity ingestion status reports', async () => {
+    const context = await ownerContext()
+
+    await db()
+      .insertInto('gatewayConnections')
+      .values({ id: newId(), createdAt: '2099-06-01T00:00:00.000Z' })
+      .execute()
+
+    const { gateway } = await fromSuccess(readGatewayActivity)({}, context)
+    const { ingestion } = await fromSuccess(readIngestionStatus)({}, context)
+
+    expect(gateway.activity).toBe('receiving')
+    expect(ingestion.gateway).toEqual({
+      ...gateway,
+      ...gatewayActivityCopy[gateway.activity],
+    })
+  })
+})
 
 describe('readIngestionStatus', () => {
   it('refuses a context that cannot read messages', async () => {
