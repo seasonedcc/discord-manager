@@ -672,6 +672,20 @@ cursor, as a `backfill_runs` telemetry family with progress rows.
 threads come over REST, and live messages keep arriving while that answer is on its way: a
 connection recorded after them would make them look like messages from before the gap.
 
+When the store refuses that row, the daemon says so and exits with code 1. Where a backfill
+resumes depends on the row: after a daemon was killed, nothing else marks the gap, and the
+next live message would hide it for good. The next start records its own connection and
+sweeps. Two details keep a message from slipping in before the exit:
+
+- **The process exits at once.** A rejected listener would end it too, but only after every
+  pending microtask had run, and a message that arrived in the same network chunk as the
+  connecting packet would be stored by then.
+- **The connection is the first write queued.** The store has one connection to SQLite, so a
+  message that arrives with the connecting packet waits behind it.
+
+Only this write stops the daemon. When the store refuses an identification, a channel
+snapshot or an archiving, the sweep still runs and the next reconnect writes it again.
+
 Those same two events are the only ones that record a connection. `clientReady` fires
 alongside `shardReady` on every startup, so listening to both would pair every connection
 row and sweep the whole server twice. A drop is recorded from `shardReconnecting` and

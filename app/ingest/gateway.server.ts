@@ -292,6 +292,20 @@ async function handleReactionsCleared(clearing: ObservedReactionClearing) {
   return { bookmark, reactions }
 }
 
+async function recordConnectionOrStopTheDaemon() {
+  const connection = await recordGatewayConnection({}, ownerContext())
+
+  if (!connection.success) {
+    console.error(
+      'The bot connected to Discord, but the store could not record it, so the ingest daemon is stopping. Check that the disk has room and that the store file can be written, then start it again with pnpm run ingest: the next start records the connection and brings back what was missed.',
+      ...connection.errors
+    )
+    process.exit(1)
+  }
+
+  return connection.data
+}
+
 async function handleGatewayConnected({
   botDiscordUserId,
   fetchActiveThreadDiscordChannelIds,
@@ -305,7 +319,7 @@ async function handleGatewayConnected({
   fetchLastMessageIds: FetchLastMessageIds
   observeChannels: () => ObservedChannel[]
 }) {
-  const connection = await recordGatewayConnection({}, ownerContext())
+  const connection = await recordConnectionOrStopTheDaemon()
 
   await handleGatewayIdentified(botDiscordUserId)
 
