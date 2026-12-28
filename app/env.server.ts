@@ -39,7 +39,7 @@ const httpPortMessage =
   'MCP_HTTP_PORT must be a whole number from 0 to 65535. Leave it unset to use 4141.'
 
 const httpTokenMessage =
-  'MCP_HTTP_TOKEN must hold the secret every client sends: letters, digits and - . _ ~ + / only, with no spaces. Make one with "openssl rand -hex 32" and put it in .env.'
+  'MCP_HTTP_TOKEN must hold the secret every client sends: at least 32 characters, using letters, digits and - . _ ~ + / only, with no spaces. Make one with "openssl rand -hex 32" and put it in .env.'
 
 const httpEnvironmentSchema = z.object({
   MCP_HTTP_HOST: z.preprocess(unsetWhenBlank, z.string().default('127.0.0.1')),
@@ -56,7 +56,7 @@ const httpEnvironmentSchema = z.object({
     unsetWhenBlank,
     z
       .string({ error: httpTokenMessage })
-      .regex(/^[A-Za-z0-9\-._~+/]+=*$/, httpTokenMessage)
+      .regex(/^[A-Za-z0-9\-._~+/]{32,}=*$/, httpTokenMessage)
   ),
 })
 

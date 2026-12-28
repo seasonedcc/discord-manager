@@ -597,11 +597,12 @@ restart invisible to a connected client. Any other method is a 405, which Stream
 clients read as "no stream here" and carry on.
 
 The token is checked before the method is judged or the body is read, by comparing SHA-256
-digests in constant time, and a missing token and a wrong one get the same 401. The settings
-live in `httpEnvironmentSchema`, apart from the product's env, because the token is required
-and its absence must never stop the daemon or the stdio server. The default address is
-loopback: the process speaks plain HTTP, and encryption belongs to whatever the owner puts in
-front of it.
+digests in constant time, and a missing token and a wrong one get the same 401. Nothing
+limits how often a client may try, so the length is what keeps a token from being guessed,
+and `mcp:http` refuses to start with one under 32 characters. The settings live in
+`httpEnvironmentSchema`, apart from the product's env, because the token is required and its
+absence must never stop the daemon or the stdio server. The default address is loopback: the
+process speaks plain HTTP, and encryption belongs to whatever the owner puts in front of it.
 
 `/health` answers a monitor that holds no token, so it says yes or no and never why. Yes means
 the gateway activity `ingestion_status` reports is `receiving`; both read it through one

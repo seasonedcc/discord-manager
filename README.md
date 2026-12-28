@@ -112,7 +112,7 @@ The second one says where it listens: `Discord Manager is serving MCP at http://
 
 | Setting | Default | What it decides |
 | --- | --- | --- |
-| `MCP_HTTP_TOKEN` | none — `mcp:http` refuses to start without it | The secret every client has to send |
+| `MCP_HTTP_TOKEN` | none — `mcp:http` refuses to start without it | The secret every client has to send, at least 32 characters long |
 | `MCP_HTTP_HOST` | `127.0.0.1` | The address to listen on. The default is reachable only from the host itself |
 | `MCP_HTTP_PORT` | `4141` | The port to listen on |
 

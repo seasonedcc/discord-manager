@@ -26,7 +26,7 @@ const serverEnvironment = {
   DISCORD_OWNER_USER_ID: '1400000000000000002',
 }
 
-const httpServerToken = 'end-to-end-http-token'
+const httpServerToken = 'end-to-end-http-token-that-guards-nothing'
 const httpServerPatienceMilliseconds = 15_000
 
 const channelMessagesPath = /^\/v10\/channels\/(\d{17,20})\/messages$/
