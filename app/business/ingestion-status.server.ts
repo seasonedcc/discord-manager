@@ -25,7 +25,11 @@ const ingestionStatusContextSchema = ownerContextSchema.extend({
 const backfillSilentSince = sql<string>`strftime('%Y-%m-%dT%H:%M:%fZ','now', ${`-${backfillStallThresholdMinutes} minutes`})`
 
 async function newestEventAt(
-  table: 'gatewayConnections' | 'gatewayDisconnections' | 'gatewayHeartbeats'
+  table:
+    | 'backfillSweepCompletions'
+    | 'gatewayConnections'
+    | 'gatewayDisconnections'
+    | 'gatewayHeartbeats'
 ) {
   const { newestAt } = await db()
     .selectFrom(table)
@@ -244,6 +248,7 @@ const readIngestionStatus = applySchema(
   ingestionStatusContextSchema
 )(async (_input, context) => {
   const { gateway, observedAt } = await readGatewaySignals()
+  const lastCheckedAt = await newestEventAt('backfillSweepCompletions')
   const states = await channelBackfillStates(context.owner.guildId).execute()
   const channelsIn = (state: ChannelBackfillState) =>
     states.filter((channel) => channel.state === state)
@@ -278,6 +283,7 @@ const readIngestionStatus = applySchema(
           (total, channel) => total + channel.storedMessageCount,
           0
         ),
+        lastCheckedAt,
         lastRunStartedAt: newestOf(states.map(({ startedAt }) => startedAt)),
         ...backfillStatusCopy[status],
       },

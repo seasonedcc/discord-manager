@@ -1,6 +1,7 @@
 import { ownerContext } from '~/business/auth.server'
 import { aChannelLeavesTheBotsView } from './a-channel-leaves-the-bots-view'
 import { aQuestionGetsAnsweredWithAReaction } from './a-question-gets-answered-with-a-reaction'
+import { aShortDropHidesAMessage } from './a-short-drop-hides-a-message'
 import { aThreadArchivesWhileTheBotIsAway } from './a-thread-archives-while-the-bot-is-away'
 import { aWorkdayOfConversation } from './a-workday-of-conversation'
 import { anAlertArrivesAsAnEmbed } from './an-alert-arrives-as-an-embed'
@@ -79,6 +80,11 @@ async function feedEveryJourney() {
     clock,
     members,
   })
+  const shortDrop = await aShortDropHidesAMessage({
+    channels: { releaseThread },
+    clock,
+    members,
+  })
 
   return {
     alert,
@@ -93,6 +99,7 @@ async function feedEveryJourney() {
       lobby,
       releaseThread,
       retiredStandup,
+      support: shortDrop.support,
     },
     clock,
     guild,
@@ -100,6 +107,7 @@ async function feedEveryJourney() {
     messages,
     owner,
     reactions,
+    shortDrop,
   }
 }
 

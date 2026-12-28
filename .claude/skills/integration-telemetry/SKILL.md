@@ -9,11 +9,15 @@ Everything here documents the repository as it is on `main`. If `main` disagrees
 
 Every call this product makes to Discord is recorded, and every reading the owner sees is derived from those records. This is the standard those operations follow. Read the canonical implementations too — `app/business/sending.server.ts` and `app/business/ingestion.server.ts` write these families, and `app/business/ingestion-status.server.ts` derives the readings — the code is the standard; this file is the rules it follows.
 
-Three families exist today, each with its own tables:
+Each family has its own tables:
 
 - `message_send_requests` / `message_send_deliveries` / `message_send_failures` / `message_send_skips` — sends issued through MCP
-- `backfill_runs` / `backfill_run_progress` / `backfill_run_completions` / `backfill_run_failures` — REST history backfills and gap sweeps
-- `gateway_connections` / `gateway_disconnections` — the daemon's link to Discord
+- `message_fetch_requests` / `message_fetch_retrievals` / `message_fetch_failures` / `message_fetch_skips` — one message read live
+- `thread_creation_requests` / `thread_creations` / `thread_creation_failures` / `thread_creation_skips` — threads opened through MCP
+- `permission_fetch_requests` / `permission_fetch_retrievals` / `permission_fetch_failures` — roles, channels and overwrites read live to answer who can do what
+- `backfill_sweeps` / `backfill_sweep_completions` / `backfill_sweep_failures` — asking Discord for every channel's last message to decide which channels a reconnect must backfill
+- `backfill_runs` / `backfill_run_progress` / `backfill_run_completions` / `backfill_run_failures` / `backfill_run_unread_reactions` — the REST history backfill of one channel
+- `gateway_connections` / `gateway_heartbeats` / `gateway_disconnections` — the daemon's link to Discord
 
 ## Each operation owns its own tables
 

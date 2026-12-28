@@ -30,8 +30,15 @@ async function aThreadArchivesWhileTheBotIsAway({
   await feed.disconnectGateway()
 
   const stillActive = [releaseThread.discordChannelId]
+  const lastMessageIds = [
+    {
+      discordChannelId: releaseThread.discordChannelId,
+      lastDiscordMessageId: null,
+    },
+  ]
   const finalSweep = await feed.reconnectGateway({
     activeThreadDiscordChannelIds: stillActive,
+    lastMessageIds,
     walkingTheHistoryOf: [
       {
         channel: hotfixThread,
@@ -56,6 +63,7 @@ async function aThreadArchivesWhileTheBotIsAway({
 
   const laterReconnect = await feed.reconnectGateway({
     activeThreadDiscordChannelIds: stillActive,
+    lastMessageIds,
   })
 
   return {

@@ -201,7 +201,7 @@ const seedDemonstrations: Record<
 > = {
   ingestion_status: {
     demonstrates:
-      'a bot receiving from Discord right now, with every channel already backfilled',
+      'a bot receiving from Discord right now, with every channel checked for missed messages and already backfilled',
     prove: async (context) => {
       const { ingestion } = await fromSuccess(readIngestionStatus)({}, context)
 
@@ -226,7 +226,13 @@ const seedDemonstrations: Record<
         )
       }
 
-      return `gateway ${ingestion.gateway.activity}, backfill ${ingestion.backfill.status} across ${ingestion.backfill.channels.completed} channels`
+      if (ingestion.backfill.lastCheckedAt === null) {
+        throw new Error(
+          'the seeded store never checked Discord for missed messages, so lastCheckedAt demonstrates nothing'
+        )
+      }
+
+      return `gateway ${ingestion.gateway.activity}, backfill ${ingestion.backfill.status} across ${ingestion.backfill.channels.completed} channels, last checked ${ingestion.backfill.lastCheckedAt}`
     },
   },
   channels_list: {

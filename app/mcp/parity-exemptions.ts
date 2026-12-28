@@ -27,12 +27,12 @@ const parityExemptions: ParityExemption[] = [
   {
     functionName: 'ingestion.backfillIngestedChannels',
     reason:
-      'A scheduler job the ingest daemon runs on startup and after every reconnect. The owner reads what it produced through ingestion_status.',
+      'A scheduler job the ingest daemon runs on startup and after every reconnect, enqueuing a backfill for each channel that may be missing something. The owner reads what it produced through ingestion_status.',
   },
   {
     functionName: 'ingestion.listBackfillableChannels',
     reason:
-      'Tells the daemon which channels its backfill sweep should visit. The owner-facing channel listing is channels_list.',
+      'Tells the daemon which channels its backfill sweep may visit, and which to visit when Discord will not say what is new. The owner-facing channel listing is channels_list.',
   },
   {
     functionName: 'ingestion.reconcileThreadArchivings',
@@ -123,6 +123,11 @@ const parityExemptions: ParityExemption[] = [
     functionName: 'ingestion.recordOwnerBookmarkReactionRemoval',
     reason:
       'Turns an un-reaction in Discord into a bookmark removal, called by the daemon on a reaction event. Clearing a bookmark from an assistant is bookmarks_resolve.',
+  },
+  {
+    functionName: 'ingestion.runBackfillSweep',
+    reason:
+      'Compares the last message Discord lists in each channel with what is stored, using a Discord REST transport only the daemon can supply. The owner reads when it last ran through ingestion_status.',
   },
   {
     functionName: 'ingestion.runChannelBackfill',

@@ -3,10 +3,10 @@ import { type Client, Events } from 'discord.js'
 import { ownerContext } from '~/business/auth.server'
 import type {
   BackfilledMessage,
+  ChannelLastMessageId,
   FetchChannelHistory,
 } from '~/business/ingestion.common'
 import {
-  listBackfillableChannels,
   reconcileThreadArchivings,
   recordChannelRemoval,
   recordChannelSnapshot,
@@ -14,6 +14,7 @@ import {
   recordIncomingMessage,
   recordMessageDeletion,
   recordMessageEdit,
+  runBackfillSweep,
   runChannelBackfill,
 } from '~/business/ingestion.server'
 import type {
@@ -129,6 +130,7 @@ async function disconnectGateway() {
 
   registerGatewayListeners(scriptedClient, {
     fetchChannelHistory: async () => [],
+    fetchLastMessageIds: async () => [],
   })
 
   const loseTheLink = handlers.get(Events.ShardReconnecting)
@@ -456,9 +458,11 @@ async function backfillChannel({
 
 async function reconnectGateway({
   activeThreadDiscordChannelIds,
+  lastMessageIds,
   walkingTheHistoryOf = [],
 }: {
   activeThreadDiscordChannelIds: string[]
+  lastMessageIds: ChannelLastMessageId[]
   walkingTheHistoryOf?: {
     channel: SeededChannel
     history: BackfilledMessage[]
@@ -472,23 +476,24 @@ async function reconnectGateway({
     )
   )
 
-  const backfillable = await fromSuccess(listBackfillableChannels)(
-    {},
-    ownerContext()
+  const { channelIds: sweptChannelIds } = await withADistinctInstant(
+    fromSuccess(runBackfillSweep)(
+      { fetchLastMessageIds: async () => lastMessageIds },
+      ownerContext()
+    )
   )
-  const backfillableChannelIds = backfillable.map((channel) => channel.id)
   const walked = []
 
   for (const { channel, history } of walkingTheHistoryOf) {
-    if (!backfillableChannelIds.includes(channel.id)) continue
+    if (!sweptChannelIds.includes(channel.id)) continue
 
     walked.push(await backfillChannel({ channel, history }))
   }
 
   return {
-    backfillableChannelIds,
     messages: walked.flatMap((run) => run.messages),
     runs: walked,
+    sweptChannelIds,
   }
 }
 
