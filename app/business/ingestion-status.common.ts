@@ -71,9 +71,9 @@ const gatewayActivityCopy = {
       'Run the ingest daemon with pnpm run ingest, and check DISCORD_BOT_TOKEN and DISCORD_GUILD_ID if it cannot connect.',
   },
   quiet: {
-    summary: 'The bot has been off Discord for more than five minutes.',
+    summary: 'The bot was last seen on Discord more than five minutes ago.',
     nextAction:
-      'Check that the ingest daemon is still running, and start it again with pnpm run ingest.',
+      'Check that the ingest daemon is still running, and start it again with pnpm run ingest if it is not. If it is, leave it running while its machine cannot reach Discord or Discord has an outage: it keeps trying and comes back on its own. If Discord can be reached, restart it: a bot Discord turned away stays off, and the restart prints why.',
   },
   receiving: {
     summary: 'The bot was connected and recording as of moments ago.',

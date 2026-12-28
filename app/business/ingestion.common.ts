@@ -66,9 +66,9 @@ const gatewayHeartbeatIntervalMinutes = 1
 const pageLimitReachedMessage =
   'Stopped at the page limit before reaching the newest messages'
 
-// A dropped shard reconnects well inside five minutes, and the daemon writes a
-// heartbeat every minute, so five minutes of silence means nothing is bringing
-// the link back on its own — or the daemon itself is gone.
+// The daemon writes a heartbeat every minute the link is up, and an ordinary
+// drop reconnects well inside five, so five minutes of silence means the link
+// is staying down or the daemon itself is gone.
 const gatewaySilenceThresholdMinutes = 5
 
 function gatewaySilenceStartedAt(observedAt: string) {
@@ -79,22 +79,16 @@ function gatewaySilenceStartedAt(observedAt: string) {
 
 function deriveGatewayActivity({
   lastAliveAt,
-  lastDisconnectedAt,
   observedAt,
 }: {
   lastAliveAt: string | null
-  lastDisconnectedAt: string | null
   observedAt: string
 }): GatewayActivity {
   if (!lastAliveAt) return 'never'
 
-  const silenceStartedAt = gatewaySilenceStartedAt(observedAt)
-  const newestSignal =
-    lastDisconnectedAt && lastDisconnectedAt > lastAliveAt
-      ? lastDisconnectedAt
-      : lastAliveAt
-
-  return newestSignal < silenceStartedAt ? 'quiet' : 'receiving'
+  return lastAliveAt < gatewaySilenceStartedAt(observedAt)
+    ? 'quiet'
+    : 'receiving'
 }
 
 function skipped(reason: IngestionSkipReason) {

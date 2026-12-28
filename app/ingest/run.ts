@@ -35,7 +35,7 @@ registerGatewayListeners(client, {
 
 scheduler.start()
 
-const stopGatewayHeartbeat = startGatewayHeartbeat(() => client.isReady())
+const stopGatewayHeartbeat = startGatewayHeartbeat(client)
 
 async function shutDown() {
   stopGatewayHeartbeat()

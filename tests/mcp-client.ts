@@ -721,7 +721,7 @@ async function openSession(transport: Transport, discord: DiscordDouble) {
   return session
 }
 
-async function openMcpSession() {
+async function openMcpSession(environment: Record<string, string> = {}) {
   const discord = await startDiscordDouble()
 
   return await openSession(
@@ -733,6 +733,7 @@ async function openMcpSession() {
         ...getDefaultEnvironment(),
         ...serverEnvironment,
         DISCORD_API_BASE_URL: discord.baseUrl,
+        ...environment,
       },
       stderr: 'inherit',
     }),

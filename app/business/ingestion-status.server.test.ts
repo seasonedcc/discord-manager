@@ -19,7 +19,11 @@ import {
   createMessage,
   ownerContext,
 } from '~/test/fixtures'
-import { db, describe, expect, it } from '~/test/prelude'
+import { afterEach, db, describe, expect, it, vi } from '~/test/prelude'
+
+afterEach(() => {
+  vi.useRealTimers()
+})
 
 function minutesAgo(minutes: number) {
   return new Date(Date.now() - minutes * 60_000).toISOString()
@@ -181,6 +185,40 @@ describe('readIngestionStatus', () => {
 
     expect(ingestion.gateway.lastAliveAt).toBe('2099-06-04T00:00:00.000Z')
     expect(ingestion.gateway.lastConnectedAt).toBe('2099-06-03T00:00:00.000Z')
+  })
+
+  it('goes quiet five minutes after the last sign of life, however recently an attempt to reconnect failed', async () => {
+    const context = await ownerContext()
+
+    await db()
+      .insertInto('gatewayHeartbeats')
+      .values({ id: newId(), createdAt: '2099-06-05T00:00:00.000Z' })
+      .execute()
+    await db()
+      .insertInto('gatewayDisconnections')
+      .values([
+        { id: newId(), createdAt: '2099-06-05T00:00:30.000Z' },
+        { id: newId(), createdAt: '2099-06-05T00:04:59.000Z' },
+        { id: newId(), createdAt: '2099-06-05T00:05:00.000Z' },
+      ])
+      .execute()
+
+    vi.setSystemTime('2099-06-05T00:05:00.000Z')
+    const beforeTheThreshold = await fromSuccess(readIngestionStatus)(
+      {},
+      context
+    )
+
+    vi.setSystemTime('2099-06-05T00:05:00.001Z')
+    const pastTheThreshold = await fromSuccess(readIngestionStatus)({}, context)
+
+    expect(beforeTheThreshold.ingestion.gateway.activity).toBe('receiving')
+    expect(pastTheThreshold.ingestion.gateway).toMatchObject({
+      activity: 'quiet',
+      lastAliveAt: '2099-06-05T00:00:00.000Z',
+      lastDisconnectedAt: '2099-06-05T00:05:00.000Z',
+      ...gatewayActivityCopy.quiet,
+    })
   })
 
   it('counts the furthest a backfill walked, not whichever progress row it read last', async () => {
