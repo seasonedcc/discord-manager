@@ -277,8 +277,8 @@ depend on the data) and after `analyze`, to one assertion, `expectEveryPlan` in
 
 `app/business/latest-state-plans.server.test.ts` holds `ingestion_status`, `channels_list`,
 `members_list`, `messages_send_status`, `activity_since`, thread creation's parent lookup,
-the daemon's channel snapshot, its archive and backfill sweeps, and where one channel's
-backfill resumes.
+the daemon's channel snapshot, the archived state a live message looks up, its archive and
+backfill sweeps, and where one channel's backfill resumes.
 
 The per-message reaction set does sort, on purpose, and no guard lists its tables. It is
 not a latest-event lookup but a standing set: each message's few reaction additions and
@@ -651,7 +651,8 @@ Gateway intents: Guilds, GuildMessages, MessageContent, GuildMessageReactions (w
 partials for reactions on uncached messages). Handlers translate events to business calls:
 
 - messageCreate → record message (+ first revision, member revision as needed, plus the
-  reply reference when Discord types the message as a reply)
+  reply reference when Discord types the message as a reply, and first of all the
+  unarchiving when the store holds the thread as archived)
 - messageUpdate → record revision (full snapshot)
 - messageDelete → record deletion
 - messageReactionAdd/Remove → a reaction event for every reactor and every emoji, plus a
@@ -790,6 +791,13 @@ bot ever saw. `channel_archivings` / `channel_unarchivings` carry that signal:
 
 - `recordChannelArchiving` and `recordChannelUnarchiving` append only on a transition,
   driven by the `threadUpdate` / `threadCreate` snapshots the gateway observes live.
+- `recordIncomingMessage` records the unarchiving itself, in the message's own transaction
+  and ahead of it, when a live message reaches a thread the store holds as archived. Posting
+  revives a thread in Discord, and the message can be the only sign of it: after a restart an
+  archived thread is not in discord.js's cache, and a `THREAD_UPDATE` for an uncached thread
+  emits no `threadUpdate`. A backfilled message says nothing about the thread now, so it
+  records none. Should a live message ever reach a thread that stays archived, the next
+  reconnect archives it again and gives it one more run.
 - `reconcileThreadArchivings` covers the daemon's downtime. Every reconnect fetches the
   guild's currently-active threads (`guild.channels.fetchActiveThreads()`, read fresh —
   the channel cache does not reflect archived state) and reconciles: known non-removed
@@ -821,17 +829,18 @@ each would be retried on every reconnect forever.
 - **A refusal settles nothing.** The cursor counts completed runs only, so a thread revived
   with access restored gets everything it missed.
 - **What this costs.** Messages missed in an archived thread the bot could not read stay
-  missing until somebody posts in it again, even when access returns first. Until then the
-  thread reads `failed`, and one that was deleted reads `failed` for good.
+  missing until the first reconnect after somebody posts in it again, even when access returns
+  first. Until then the thread reads `failed`, and one that was deleted reads `failed` for
+  good.
 
-A revived thread re-enters the sweep and its gap is filled, even when a live message reached
-it while the sweeps were still leaving it out. A thread that was never archived is always a
-candidate. At a millisecond tie the thread is backfilled again, which costs one REST call and
-loses nothing.
+A revived thread re-enters the sweep and its gap is filled at the next reconnect, even when it
+has archived again by then. A thread that was never archived is always a candidate. At a
+millisecond tie the thread is backfilled again, which costs one REST call and loses nothing.
 
-One case is still lost. When a thread that is already archived is revived, posted in and
+One gap waits longer. When a thread that is already archived is revived, posted in and
 archived again, all while the bot is disconnected, it is missing from the active threads at
-the next reconnect and has already had its final run, so nothing shows that it moved.
+the next reconnect and has already had its final run, so nothing shows that it moved. Those
+messages are recovered at the first reconnect after somebody posts in the thread again.
 
 ### Mentions mean what Discord means
 
