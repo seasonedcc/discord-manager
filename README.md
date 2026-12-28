@@ -67,7 +67,7 @@ pnpm run db:migrate
 pnpm run ingest
 ```
 
-This is the long-running daemon: it connects to Discord's gateway, records everything as it happens — text, embeds, reactions, and what each message has attached to it — and backfills the history it missed while it was away, on startup and again after every reconnect. Threads Discord has archived get one last backfill each, so nothing said just before they went quiet is lost, and then they stop costing a request on every reconnect; post in one and it comes straight back. Keep it running however you keep things running (a terminal tab is fine to start).
+This is the long-running daemon: it connects to Discord's gateway, records everything as it happens — text, embeds, reactions, and what each message has attached to it — and backfills the history it missed while it was away, on startup and again after every reconnect. Each time it connects it asks Discord for the last message in every channel, and backfills only the channels that hold something newer than it has stored, that it has never backfilled, or whose last backfill did not finish — so a reconnect that missed nothing costs a few requests for the whole server rather than one per channel. If Discord will not answer, it backfills every channel. Threads Discord has archived get one last backfill each, so nothing said just before they went quiet is lost; post in one and it comes straight back. Keep it running however you keep things running (a terminal tab is fine to start).
 
 ### 5. Wire up your assistant
 
@@ -188,7 +188,7 @@ The seed only ever runs against a freshly created, empty database. With demo cre
 | `messages_send` | A message posted to a channel as your bot, optionally as a reply to a message in that same channel, or as a guarded retry of an earlier send |
 | `messages_send_status` | Where a send ended up — delivered, skipped, failed, still on its way, or stalled when nothing was ever recorded — whether it can be retried, and every attempt already made at it |
 | `threads_create` | A public thread created in a channel, or anchored on a message the bot has ingested, with a `channelId` of its own to post into and the link that opens it in Discord |
-| `ingestion_status` | Whether the bot is receiving from Discord, and how far backfills have got |
+| `ingestion_status` | Whether the bot is receiving from Discord, how far backfills have got, when it last checked every channel for missed messages, and when a channel last needed a backfill |
 
 ## Good to know
 

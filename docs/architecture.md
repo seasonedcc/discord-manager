@@ -226,7 +226,8 @@ field rather than a missing parent.
 A reader that needs only the instant of a table's newest row asks for `max(created_at)`:
 events that share that instant agree on it, so the tie-break has nothing to decide, and the
 table's `created_at` index answers with one seek. `ingestion_status` reads the newest
-gateway connection, disconnection and heartbeat this way.
+gateway connection, disconnection and heartbeat, and the newest completed backfill sweep,
+this way.
 
 The bot identity that `mentions_list`, `members_list` and `activity_since` compare against
 is read from `gateway_identifications` alone, with the guild's id found through a scalar
@@ -400,7 +401,17 @@ skip-reason enum; no shared framework, no shared enums:
   `...unread_reactions` — REST history backfills. Each channel's newest run gives a state,
   and the reading rolls those states up worst-first into counts, the names of the channels
   whose newest run failed, the names of those whose newest run stored messages Discord
-  would not list the reactors of, and how many channels no run has ever visited.
+  would not list the reactors of, and how many channels no run has ever visited. A channel
+  the sweep leaves alone gets no new run, so its fetched and stored counts and its unread
+  reactions stand until its next real one.
+- `backfill_sweeps` / `backfill_sweep_completions` (with `checked_channel_count` and
+  `queued_channel_count`) / `backfill_sweep_failures` — asking Discord for the last message
+  in every channel, once per connection, to decide which channels get a run. A quiet sweep
+  writes one request row and one completion however many channels the server has.
+  `ingestion_status` reads the newest completion as `lastCheckedAt`, because on a healthy
+  bot `lastRunStartedAt` can be weeks old. A failure is not surfaced: the sweep answers it by
+  giving every channel a run, and those runs say what became of the history. The family
+  carries no silence window, because no reading calls a sweep pending.
 - `gateway_connections` / `gateway_heartbeats` / `gateway_disconnections` — activity
   derivation reads `receiving | quiet | never` from the newest sign of life against a
   named silence-threshold constant, so a daemon that died without disconnecting goes
@@ -644,10 +655,11 @@ partials for reactions on uncached messages). Handlers translate events to busin
 - channel/thread create/update/delete → channel revisions/removals, plus the archiving or
   unarchiving event when a thread's archived state changed
 
-Startup runs a backfill per readable channel from the newest stored message forward, as a
-`backfill_runs` telemetry family with progress rows. A fresh identify (`shardReady`) and a
-resume (`shardResume`) both re-run the gap sweep; the sweep asks the scheduler to keep only
-one waiting copy of itself, so a reconnect storm queues one sweep rather than ten.
+A fresh identify (`shardReady`) and a resume (`shardResume`) both enqueue the gap sweep,
+`backfillIngestedChannels`; the sweep asks the scheduler to keep only one waiting copy of
+itself, so a reconnect storm queues one sweep rather than ten. `runBackfillSweep` decides
+which channels it gives a backfill, and each of those walks from the newest stored message
+forward, as a `backfill_runs` telemetry family with progress rows.
 
 Those same two events are the only ones that record a connection. `clientReady` fires
 alongside `shardReady` on every startup, so listening to both would pair every connection
@@ -657,6 +669,42 @@ retry and the second only for the close codes it never will, so either one alone
 leave the other's drops unrecorded. `shardError` records nothing — an error that breaks
 the link closes it too and therefore already arrives as one of those two, and an error
 that leaves the link standing is not a drop at all.
+
+### A sweep backfills only what may be missing something
+
+A backfill costs a REST request and two permanent rows even when it finds nothing, so a
+sweep that gave every channel one would make each reconnect as expensive as the server is
+wide. The sweep reads the last message id of every channel first — two requests for the
+whole server, `guild.channels.fetch()` and `guild.channels.fetchActiveThreads()`, both read
+fresh — and leaves a channel alone only when all of these hold:
+
+- its newest backfill run completed;
+- the listing contains it;
+- the listed last message id is no newer than the newest message stored, compared as
+  numbers because snowflakes differ in length.
+
+Everything else gets a run: a channel never backfilled, one whose newest run failed or left
+no outcome, one that is behind, and one the listing does not mention. Leaving a channel alone
+therefore never hides a state `ingestion_status` reports: a failed channel gets a real run,
+and that run is what clears it.
+
+- **The listing is read inside the job.** The scheduler keeps the *older* of two waiting
+  sweeps, so a listing captured when the first reconnect enqueued it would not know what was
+  posted before the second. The payload carries the function that reads the listing instead.
+- **A null last message id reads as nothing ever posted.** Channels that hold no messages of
+  their own — categories, forums — are reported as null too, whatever Discord sends: a
+  forum's `last_message_id` is the id of its newest thread, not of a message. Such a channel
+  gets its first run and then stays quiet.
+- **A kind of channel discord.js does not know stays out of the listing.** `fetch()` hands it
+  over as null; reading it would throw, and every sweep would fall back to every channel.
+- **An id the store can never reach costs a run per sweep.** Discord keeps pointing at a
+  channel's last message after it is deleted, so when the store never had that message the
+  channel reads as behind until somebody posts again.
+- **A listing Discord refuses costs requests, never history.** The sweep records the failure
+  and gives every backfillable channel a run.
+- **The listing reaches SQLite as one JSON value** that `json_each` unfolds, so a server with
+  thousands of channels cannot run into the limit on bound variables, and one query compares
+  every channel.
 
 ### Archived threads and the one-final-sweep rule
 
@@ -673,15 +721,17 @@ bot ever saw. `channel_archivings` / `channel_unarchivings` carry that signal:
   threads missing from that list are archived, archived threads back on it are unarchived.
   It runs before the sweep is enqueued. A failed fetch degrades to the old behavior — the
   connection is still recorded, the sweep still runs, and nothing is marked archived.
-- `listBackfillableChannels` skips a channel only when its latest archived-pair event is an
-  archiving **and** a `backfill_runs` row for that channel is newer than that archiving.
+- `listBackfillableChannels` leaves a channel out only when its latest archived-pair event is
+  an archiving **and** a `backfill_runs` row for that channel is newer than that archiving.
+  The sweep chooses among the channels that rule keeps.
 
 That last rule is what keeps the change lossless. A thread that archives — whether observed
-live or discovered by reconciliation after downtime — is swept exactly once more, which is
-what collects the messages posted just before it went quiet, and drops out of every later
-sweep. A revived thread re-enters the sweep and its gap is filled. A thread that was never
-archived is always swept. At a millisecond tie the thread is swept again, which costs one
-REST call and loses nothing.
+live or discovered by reconciliation after downtime — is backfilled exactly once more, which
+is what collects the messages posted just before it went quiet, and drops out of every later
+sweep. The listing holds only active threads, so an archived one is missing from it and
+always gets that final run. A revived thread re-enters the sweep and its gap is filled. A
+thread that was never archived is always a candidate. At a millisecond tie the thread is
+backfilled again, which costs one REST call and loses nothing.
 
 ### Mentions mean what Discord means
 

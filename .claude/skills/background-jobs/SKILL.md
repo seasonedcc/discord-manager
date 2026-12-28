@@ -115,11 +115,13 @@ async ({ channelId, fetchChannelHistory }: { channelId: string; fetchChannelHist
 
 A field carried only so a log line can print it is a field that will drift from the row it was copied off.
 
+A value Discord can change while the job waits is not payload either. A deduped job keeps its *older* waiting payload, so a listing captured at enqueue time is stale by the time a second enqueue is dropped. Pass the function that reads it, as `backfillIngestedChannels` does with `fetchLastMessageIds`, and call it inside the run.
+
 ## Fan-out
 
 A discovery job finds the units of work and enqueues one child per unit; the child is idempotent for its own unit. The discovery job holds the queue for as long as its query takes and no longer, and one unit failing retries alone.
 
-`backfillIngestedChannels` and `backfillChannel` in `app/business/ingestion.server.ts` are the worked example. The parent lists the channels the bot can still see and enqueues one `backfillChannel` per channel; it is declared `{ dedupe: true }` so a reconnect storm cannot stack sweeps behind each other. Its trigger today is a gateway event, not a clock: `handleGatewayConnected` in `app/ingest/gateway.server.ts` enqueues it after recording the connection and the channel snapshots. `makeCronJob` is the right parent instead when the trigger is genuinely a clock rather than something the daemon observed.
+`backfillIngestedChannels` and `backfillChannel` in `app/business/ingestion.server.ts` are the worked example. The parent asks Discord which channels hold something new and enqueues one `backfillChannel` for each channel that may be missing history; it is declared `{ dedupe: true }` so a reconnect storm cannot stack sweeps behind each other. Its trigger today is a gateway event, not a clock: `handleGatewayConnected` in `app/ingest/gateway.server.ts` enqueues it after recording the connection and the channel snapshots. `makeCronJob` is the right parent instead when the trigger is genuinely a clock rather than something the daemon observed.
 
 ## When not to use the scheduler
 
@@ -134,7 +136,7 @@ Load `testing` for the surrounding conventions, and its Virtual time section bef
 **The handler**: call `run` directly with the payload. There is no helpers argument; `JobRun<Payload>` takes the payload alone.
 
 ```typescript
-await backfillIngestedChannels.run({ fetchChannelHistory: history.fetchChannelHistory })
+await backfillIngestedChannels.run({ fetchChannelHistory: history.fetchChannelHistory, fetchLastMessageIds })
 ```
 
 **That something enqueues**: spy on the job's `enqueue`. It returns `void`, so stub it with an implementation, not a resolved value, and restore it afterwards.
@@ -142,7 +144,7 @@ await backfillIngestedChannels.run({ fetchChannelHistory: history.fetchChannelHi
 ```typescript
 const enqueue = vi.spyOn(backfillChannel, 'enqueue').mockImplementation(() => {})
 
-await backfillIngestedChannels.run({ fetchChannelHistory: history.fetchChannelHistory })
+await backfillIngestedChannels.run({ fetchChannelHistory: history.fetchChannelHistory, fetchLastMessageIds })
 
 expect(enqueue).toHaveBeenCalledWith({ channelId: channel.id, fetchChannelHistory: history.fetchChannelHistory })
 ```
