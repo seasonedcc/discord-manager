@@ -23,7 +23,7 @@ type IngestionStatus = {
 }
 
 test('history whose reactors Discord would not list still arrives', async () => {
-  const { backfill, channels, clock } = fixtures()
+  const { backfill, channels, clock, cutShort } = fixtures()
   const session = await openMcpSession()
   const { message } = backfill.reactionsUnread
 
@@ -41,8 +41,9 @@ test('history whose reactors Discord would not list still arrives', async () => 
 
   const { ingestion } = await session.call<IngestionStatus>('ingestion_status')
 
-  assert.equal(ingestion.backfill.channels.reactionsUnread, 1)
-  assert.deepEqual(ingestion.backfill.reactionsUnreadChannelNames, [
+  assert.equal(ingestion.backfill.channels.reactionsUnread, 2)
+  assert.deepEqual([...ingestion.backfill.reactionsUnreadChannelNames].sort(), [
     backfill.reactionsUnread.channel.name,
+    cutShort.retroThread.name,
   ])
 })

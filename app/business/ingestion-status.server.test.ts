@@ -8,7 +8,10 @@ import {
   readGatewayActivity,
   readIngestionStatus,
 } from '~/business/ingestion-status.server'
-import { backfillStallThresholdMinutes } from '~/business/ingestion.common'
+import {
+  backfillStallThresholdMinutes,
+  pageLimitReachedMessage,
+} from '~/business/ingestion.common'
 import { newId } from '~/framework/db.server'
 import {
   createChannel,
@@ -31,6 +34,34 @@ async function startBackfillRun(
     .values({ id: newId(), channelId, createdAt: startedAt })
     .returningAll()
     .executeTakeFirstOrThrow()
+}
+
+function completeBackfillRun(backfillRunId: string) {
+  return db()
+    .insertInto('backfillRunCompletions')
+    .values({
+      backfillRunId,
+      fetchedMessageCount: 0,
+      id: newId(),
+      storedMessageCount: 0,
+    })
+    .execute()
+}
+
+function failBackfillRun(backfillRunId: string, errorMessage: string) {
+  return db()
+    .insertInto('backfillRunFailures')
+    .values({ backfillRunId, errorMessage, id: newId() })
+    .execute()
+}
+
+async function leaveReactionsUnread(backfillRunId: string, channelId: string) {
+  const message = await createMessage({ channelId })
+
+  await db()
+    .insertInto('backfillRunUnreadReactions')
+    .values({ backfillRunId, id: newId(), messageId: message.id })
+    .execute()
 }
 
 async function recordBackfillSweep(createdAt: string) {
@@ -280,6 +311,35 @@ describe('readIngestionStatus', () => {
     expect(ingestion.backfill.failedChannelNames).toEqual(['incident-room'])
   })
 
+  it('reads a backfill waiting to go on after a full run as running, however long its turn takes', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const startedAt = minutesAgo(backfillStallThresholdMinutes + 1)
+    const run = await startBackfillRun(channel.id, startedAt)
+
+    await db()
+      .insertInto('backfillRunFailures')
+      .values({
+        backfillRunId: run.id,
+        createdAt: startedAt,
+        errorMessage: pageLimitReachedMessage,
+        id: newId(),
+      })
+      .execute()
+
+    const { ingestion } = await fromSuccess(readIngestionStatus)(
+      {},
+      await ownerContext({ guildId: guild.id })
+    )
+
+    expect(ingestion.backfill).toMatchObject({
+      status: 'running',
+      channels: { completed: 0, failed: 0, running: 1, stalled: 0 },
+      failedChannelNames: [],
+      ...backfillStatusCopy.running,
+    })
+  })
+
   it('reads a backfill that has said nothing for too long as stalled', async () => {
     const guild = await createGuild()
     const channel = await createChannel({ guildId: guild.id })
@@ -448,6 +508,96 @@ describe('readIngestionStatus', () => {
       },
       reactionsUnreadChannelNames: ['design-review'],
       ...backfillStatusCopy.reactionsUnread,
+    })
+  })
+
+  it.each([
+    { ending: 'stopped at the page limit', reason: pageLimitReachedMessage },
+    { ending: 'failed partway', reason: 'Discord answered 500' },
+  ])(
+    'still names the channel when the run that could not read reactions $ending and a later one finished',
+    async ({ reason }) => {
+      const guild = await createGuild()
+      const channel = await createChannel({
+        guildId: guild.id,
+        name: 'design-review',
+      })
+      const sameInstant = minutesAgo(3)
+      const earlier = await startBackfillRun(channel.id, sameInstant)
+      const cutShort = await startBackfillRun(channel.id, sameInstant)
+      const inBetween = await startBackfillRun(channel.id, minutesAgo(2))
+      const last = await startBackfillRun(channel.id, minutesAgo(1))
+
+      await completeBackfillRun(earlier.id)
+      await leaveReactionsUnread(cutShort.id, channel.id)
+      await failBackfillRun(cutShort.id, reason)
+      await failBackfillRun(inBetween.id, reason)
+      await completeBackfillRun(last.id)
+
+      const { ingestion } = await fromSuccess(readIngestionStatus)(
+        {},
+        await ownerContext({ guildId: guild.id })
+      )
+
+      expect(ingestion.backfill).toMatchObject({
+        status: 'reactionsUnread',
+        channels: { completed: 0, reactionsUnread: 1 },
+        reactionsUnreadChannelNames: ['design-review'],
+      })
+    }
+  )
+
+  it.each([
+    { apart: 'a minute apart', firstAt: minutesAgo(2), lastAt: minutesAgo(1) },
+    {
+      apart: 'in the same instant',
+      firstAt: '2026-07-30T09:00:00.000Z',
+      lastAt: '2026-07-30T09:00:00.000Z',
+    },
+  ])(
+    'stops naming the channel once another backfill finished after the one that completed without them, $apart',
+    async ({ firstAt, lastAt }) => {
+      const guild = await createGuild()
+      const channel = await createChannel({ guildId: guild.id })
+      const first = await startBackfillRun(channel.id, firstAt)
+      const last = await startBackfillRun(channel.id, lastAt)
+
+      await leaveReactionsUnread(first.id, channel.id)
+      await completeBackfillRun(first.id)
+      await completeBackfillRun(last.id)
+
+      const { ingestion } = await fromSuccess(readIngestionStatus)(
+        {},
+        await ownerContext({ guildId: guild.id })
+      )
+
+      expect(ingestion.backfill).toMatchObject({
+        status: 'completed',
+        channels: { completed: 1, reactionsUnread: 0 },
+        reactionsUnreadChannelNames: [],
+      })
+    }
+  )
+
+  it('names no channel for the reactions another one is missing', async () => {
+    const guild = await createGuild()
+    const partial = await createChannel({ guildId: guild.id, name: 'partial' })
+    const whole = await createChannel({ guildId: guild.id, name: 'whole' })
+    const partialRun = await startBackfillRun(partial.id)
+    const wholeRun = await startBackfillRun(whole.id)
+
+    await leaveReactionsUnread(partialRun.id, partial.id)
+    await completeBackfillRun(partialRun.id)
+    await completeBackfillRun(wholeRun.id)
+
+    const { ingestion } = await fromSuccess(readIngestionStatus)(
+      {},
+      await ownerContext({ guildId: guild.id })
+    )
+
+    expect(ingestion.backfill).toMatchObject({
+      channels: { completed: 1, reactionsUnread: 1 },
+      reactionsUnreadChannelNames: ['partial'],
     })
   })
 

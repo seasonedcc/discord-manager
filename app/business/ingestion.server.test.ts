@@ -4,15 +4,18 @@ import { sql } from 'kysely'
 import { ownerCaps, ownerContext } from '~/business/auth.server'
 import { readIngestionStatus } from '~/business/ingestion-status.server'
 import { newId } from '~/framework/db.server'
+import { makeSchedulerRunner } from '~/framework/scheduler.server'
 import {
   createChannel,
   createGuild,
   createMessage,
   snowflake,
 } from '~/test/fixtures'
-import { db, describe, expect, it, vi } from '~/test/prelude'
+import { beforeEach, db, describe, expect, it, vi } from '~/test/prelude'
+import { atADistinctInstant } from '~/test/store-clock'
 import {
   type BackfilledMessage,
+  ChannelHistoryRefusedError,
   type ChannelLastMessageId,
   type FetchChannelHistory,
   backfillPageSize,
@@ -107,6 +110,34 @@ function fullPage() {
   return Array.from({ length: backfillPageSize }, () => backfilledMessage())
 }
 
+function consecutiveMessages(count: number) {
+  const firstId = BigInt(snowflake())
+  const firstInstant = Date.parse('2026-07-30T09:00:00.000Z')
+
+  return Array.from({ length: count }, (_, index) =>
+    backfilledMessage({
+      discordCreatedAt: new Date(firstInstant + index * 1000).toISOString(),
+      discordMessageId: (firstId + BigInt(index)).toString(),
+    })
+  )
+}
+
+function discordHolding(messages: BackfilledMessage[]) {
+  const requests: Parameters<FetchChannelHistory>[0][] = []
+  const fetchChannelHistory: FetchChannelHistory = async (request) => {
+    requests.push(request)
+
+    return messages
+      .filter(
+        ({ discordMessageId }) =>
+          BigInt(discordMessageId) > BigInt(request.afterDiscordMessageId)
+      )
+      .slice(0, request.limit)
+  }
+
+  return { fetchChannelHistory, messages, requests }
+}
+
 function fakeChannelHistory(pages: BackfilledMessage[][]) {
   const requests: Parameters<FetchChannelHistory>[0][] = []
   let nextPage = 0
@@ -120,6 +151,14 @@ function fakeChannelHistory(pages: BackfilledMessage[][]) {
   }
 
   return { fetchChannelHistory, requests }
+}
+
+const failToAnswer: FetchChannelHistory = async () => {
+  throw new Error('Discord answered 500')
+}
+
+const refuseTheHistory: FetchChannelHistory = async () => {
+  throw new ChannelHistoryRefusedError('Missing Access')
 }
 
 async function configuredGuild() {
@@ -209,6 +248,21 @@ function attachmentsOf(messageRevisionId: string) {
     .where('messageRevisionId', '=', messageRevisionId)
     .orderBy('position', 'asc')
     .execute()
+}
+
+function messageInThread(thread: { discordChannelId: string }) {
+  return {
+    author: observedAuthor(),
+    channel: {
+      discordChannelId: thread.discordChannelId,
+      isThread: true,
+      name: 'incident',
+    },
+    content: 'back to this one',
+    discordCreatedAt: '2026-07-30T10:00:00.000Z',
+    discordMessageId: snowflake(),
+    mentionedDiscordUserIds: [],
+  }
 }
 
 describe('recordIncomingMessage', () => {
@@ -563,6 +617,96 @@ describe('recordIncomingMessage', () => {
 
     expect(second.outcome).toBe('already_ingested')
     expect(await replyReferencesOf(discordMessageId)).toHaveLength(1)
+  })
+
+  it('records that an archived thread came back, ahead of the live message that brought it back', async () => {
+    const guild = await createGuild()
+    const context = ownerContextFor(guild)
+    const thread = await createChannel({ guildId: guild.id, isThread: 1 })
+
+    await archive(thread, context)
+
+    const result = await fromSuccess(recordIncomingMessage)(
+      messageInThread(thread),
+      context
+    )
+    const unarchivings = await channelUnarchivingsOf(thread.id)
+
+    expect(unarchivings).toHaveLength(1)
+    expect(unarchivings[0].id < result.messageId).toBe(true)
+  })
+
+  it('records the revival once, however many live messages follow', async () => {
+    const guild = await createGuild()
+    const context = ownerContextFor(guild)
+    const thread = await createChannel({ guildId: guild.id, isThread: 1 })
+
+    await archive(thread, context)
+    await fromSuccess(recordIncomingMessage)(messageInThread(thread), context)
+    await fromSuccess(recordIncomingMessage)(messageInThread(thread), context)
+
+    expect(await channelUnarchivingsOf(thread.id)).toHaveLength(1)
+  })
+
+  it('records the revival once however closely a thread update and a live message follow each other', async () => {
+    const guild = await createGuild()
+    const context = ownerContextFor(guild)
+    const revivals: number[] = []
+
+    for (let headStart = 0; headStart < 60; headStart += 1) {
+      const thread = await createChannel({ guildId: guild.id, isThread: 1 })
+
+      await archive(thread, context)
+
+      const updating = recordChannelUnarchiving(
+        { discordChannelId: thread.discordChannelId },
+        context
+      )
+
+      for (let tick = 0; tick < headStart; tick += 1) await Promise.resolve()
+
+      await Promise.all([
+        updating,
+        recordIncomingMessage(messageInThread(thread), context),
+      ])
+
+      revivals.push((await channelUnarchivingsOf(thread.id)).length)
+    }
+
+    expect(new Set(revivals)).toEqual(new Set([1]))
+  })
+
+  it('records the revival even when a backfill stored the live message first', async () => {
+    const guild = await createGuild()
+    const context = ownerContextFor(guild)
+    const thread = await createChannel({ guildId: guild.id, isThread: 1 })
+    const [live] = consecutiveMessages(1)
+
+    await archive(thread, context)
+    await backfill(thread, context, [live])
+
+    expect(await storedMessageIdsOf(thread)).toEqual(idsOf([live]))
+    expect(await channelUnarchivingsOf(thread.id)).toHaveLength(0)
+
+    await hearLive(thread, live, context, { isThread: true })
+
+    expect(await channelUnarchivingsOf(thread.id)).toHaveLength(1)
+  })
+
+  it.each([
+    { isThread: 0, kind: 'an ordinary channel' },
+    { isThread: 1, kind: 'an active thread' },
+  ])('records no revival for $kind', async ({ isThread }) => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id, isThread })
+    const [live] = consecutiveMessages(1)
+
+    await hearLive(channel, live, ownerContextFor(guild), {
+      isThread: isThread === 1,
+    })
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf([live]))
+    expect(await channelUnarchivingsOf(channel.id)).toHaveLength(0)
   })
 })
 
@@ -2309,27 +2453,40 @@ describe('recordMessageReactionClearing', () => {
 })
 
 async function backfillTelemetryOf(backfillRunId: string) {
-  const [completions, failures, progress] = await Promise.all([
-    db()
-      .selectFrom('backfillRunCompletions')
-      .selectAll()
-      .where('backfillRunId', '=', backfillRunId)
-      .execute(),
-    db()
-      .selectFrom('backfillRunFailures')
-      .selectAll()
-      .where('backfillRunId', '=', backfillRunId)
-      .execute(),
-    db()
-      .selectFrom('backfillRunProgress')
-      .selectAll()
-      .where('backfillRunId', '=', backfillRunId)
-      .orderBy('createdAt', 'asc')
-      .orderBy('id', 'asc')
-      .execute(),
-  ])
+  const [advances, completions, failures, progress, refusals] =
+    await Promise.all([
+      db()
+        .selectFrom('backfillRunAdvances')
+        .selectAll()
+        .where('backfillRunId', '=', backfillRunId)
+        .orderBy('createdAt', 'asc')
+        .orderBy('id', 'asc')
+        .execute(),
+      db()
+        .selectFrom('backfillRunCompletions')
+        .selectAll()
+        .where('backfillRunId', '=', backfillRunId)
+        .execute(),
+      db()
+        .selectFrom('backfillRunFailures')
+        .selectAll()
+        .where('backfillRunId', '=', backfillRunId)
+        .execute(),
+      db()
+        .selectFrom('backfillRunProgress')
+        .selectAll()
+        .where('backfillRunId', '=', backfillRunId)
+        .orderBy('createdAt', 'asc')
+        .orderBy('id', 'asc')
+        .execute(),
+      db()
+        .selectFrom('backfillRunRefusals')
+        .selectAll()
+        .where('backfillRunId', '=', backfillRunId)
+        .execute(),
+    ])
 
-  return { completions, failures, progress }
+  return { advances, completions, failures, progress, refusals }
 }
 
 describe('runChannelBackfill', () => {
@@ -2740,14 +2897,17 @@ describe('runChannelBackfill', () => {
     expect(await reactionAdditionsOf(alreadyStored.id)).toHaveLength(0)
   })
 
-  it('asks Discord for history after the newest message already stored', async () => {
+  it('asks Discord for history after the newest message stored since a backfill finished', async () => {
     const guild = await createGuild()
     const channel = await createChannel({ guildId: guild.id })
     const newest = await createMessage({
       channelId: channel.id,
       discordCreatedAt: '2026-07-30T08:00:00.000Z',
+      recordedAt: '2020-01-01T00:00:00.000Z',
     })
     const history = fakeChannelHistory([[]])
+
+    await recordCompletedBackfillRunFor(channel.id, '2020-01-01T00:00:00.001Z')
 
     await fromSuccess(runChannelBackfill)(
       {
@@ -2840,6 +3000,25 @@ describe('runChannelBackfill', () => {
     expect(telemetry.failures).toHaveLength(1)
     expect(telemetry.failures[0].errorMessage).toBe('Discord answered 500')
     expect(telemetry.completions).toHaveLength(0)
+    expect(telemetry.refusals).toHaveLength(0)
+  })
+
+  it('records a refusal beside the failure and leaves the scheduler nothing to retry', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+
+    const result = await fromSuccess(runChannelBackfill)(
+      { channelId: channel.id, fetchChannelHistory: refuseTheHistory },
+      ownerContextFor(guild)
+    )
+
+    const telemetry = await backfillTelemetryOf(result.backfillRunId)
+
+    expect(result.outcome).toBe('refused')
+    expect(telemetry.failures).toHaveLength(1)
+    expect(telemetry.failures[0].errorMessage).toBe('Missing Access')
+    expect(telemetry.refusals).toHaveLength(1)
+    expect(telemetry.completions).toHaveLength(0)
   })
 
   it('records a failure, not a completion, when it stops at the page limit', async () => {
@@ -2928,7 +3107,8 @@ describe('runChannelBackfill', () => {
         ).toISOString(),
       })
     )
-    const history = fakeChannelHistory([firstPage, [backfilledMessage()]])
+    const lastMessage = backfilledMessage()
+    const history = fakeChannelHistory([firstPage, [lastMessage]])
 
     const result = await fromSuccess(runChannelBackfill)(
       {
@@ -2951,6 +3131,9 @@ describe('runChannelBackfill', () => {
         .map((row) => row.fetchedMessageCount)
         .sort((one, other) => one - other)
     ).toEqual([100, 101])
+    expect(
+      telemetry.advances.map((row) => row.reachedDiscordMessageId)
+    ).toEqual([firstPage[99].discordMessageId, lastMessage.discordMessageId])
     expect(telemetry.completions).toHaveLength(1)
   })
 })
@@ -3053,7 +3236,10 @@ describe('listBackfillableChannels', () => {
 
     expect(owedTheFinalSweep.map((channel) => channel.id)).toEqual([thread.id])
 
-    await recordBackfillRunFor(thread.id, await anInstantAfterArchiving(thread))
+    await recordCompletedBackfillRunFor(
+      thread.id,
+      await anInstantAfterArchiving(thread)
+    )
 
     const afterTheFinalSweep = await fromSuccess(listBackfillableChannels)(
       {},
@@ -3068,7 +3254,7 @@ describe('listBackfillableChannels', () => {
     const context = ownerContextFor(guild)
     const thread = await createChannel({ guildId: guild.id, isThread: 1 })
 
-    await recordBackfillRunFor(thread.id, '2020-01-01T00:00:00.000Z')
+    await recordCompletedBackfillRunFor(thread.id, '2020-01-01T00:00:00.000Z')
     await fromSuccess(recordChannelArchiving)(
       { discordChannelId: thread.discordChannelId },
       context
@@ -3088,7 +3274,10 @@ describe('listBackfillableChannels', () => {
       { discordChannelId: thread.discordChannelId },
       context
     )
-    await recordBackfillRunFor(thread.id, await anInstantAfterArchiving(thread))
+    await recordCompletedBackfillRunFor(
+      thread.id,
+      await anInstantAfterArchiving(thread)
+    )
     await fromSuccess(recordChannelUnarchiving)(
       { discordChannelId: thread.discordChannelId },
       context
@@ -3109,7 +3298,7 @@ describe('listBackfillableChannels', () => {
       'channelArchivings',
       '2099-04-01T00:00:00.000Z'
     )
-    await recordBackfillRunFor(thread.id, '2099-04-01T00:01:00.000Z')
+    await recordCompletedBackfillRunFor(thread.id, '2099-04-01T00:01:00.000Z')
     await recordArchiveEventFor(
       thread.id,
       'channelUnarchivings',
@@ -3161,8 +3350,14 @@ describe('listBackfillableChannels', () => {
       'unarchiving',
       sameInstant
     )
-    await recordBackfillRunFor(archivedLast.id, '2099-03-01T00:00:01.000Z')
-    await recordBackfillRunFor(unarchivedLast.id, '2099-03-01T00:00:01.000Z')
+    await recordCompletedBackfillRunFor(
+      archivedLast.id,
+      '2099-03-01T00:00:01.000Z'
+    )
+    await recordCompletedBackfillRunFor(
+      unarchivedLast.id,
+      '2099-03-01T00:00:01.000Z'
+    )
 
     const channels = await fromSuccess(listBackfillableChannels)({}, context)
 
@@ -3225,7 +3420,7 @@ function theSnowflakeAfter(discordMessageId: string) {
 }
 
 async function sweepTelemetryOf(backfillSweepId: string) {
-  const [completions, failures] = await Promise.all([
+  const [completions, failures, queuedChannels] = await Promise.all([
     db()
       .selectFrom('backfillSweepCompletions')
       .selectAll()
@@ -3236,9 +3431,14 @@ async function sweepTelemetryOf(backfillSweepId: string) {
       .selectAll()
       .where('backfillSweepId', '=', backfillSweepId)
       .execute(),
+    db()
+      .selectFrom('backfillSweepQueuedChannels')
+      .select('channelId')
+      .where('backfillSweepId', '=', backfillSweepId)
+      .execute(),
   ])
 
-  return { completions, failures }
+  return { completions, failures, queuedChannels }
 }
 
 async function countEveryRow() {
@@ -3258,7 +3458,1003 @@ async function countEveryRow() {
   return total
 }
 
+async function connectGateway(context: OwnerContext) {
+  await atADistinctInstant(() =>
+    fromSuccess(recordGatewayConnection)({}, context)
+  )
+}
+
+async function dropGateway(context: OwnerContext) {
+  await atADistinctInstant(() =>
+    fromSuccess(recordGatewayDisconnection)({}, context)
+  )
+}
+
+async function hearLive(
+  channel: SweptChannel,
+  message: BackfilledMessage,
+  context: OwnerContext,
+  { isThread = false }: { isThread?: boolean } = {}
+) {
+  await atADistinctInstant(() =>
+    fromSuccess(recordIncomingMessage)(
+      {
+        ...message,
+        channel: {
+          discordChannelId: channel.discordChannelId,
+          isThread,
+          name: 'general',
+        },
+      },
+      context
+    )
+  )
+}
+
+async function storeLiveAsAnEarlierVersionDid(
+  thread: SweptChannel,
+  { discordCreatedAt, discordMessageId }: BackfilledMessage
+) {
+  await atADistinctInstant(() =>
+    createMessage({ channelId: thread.id, discordCreatedAt, discordMessageId })
+  )
+}
+
+function storedMessageIdsOf(channel: SweptChannel) {
+  return db()
+    .selectFrom('messages')
+    .select('discordMessageId')
+    .where('channelId', '=', channel.id)
+    .orderBy('discordCreatedAt', 'asc')
+    .execute()
+    .then((rows) => rows.map(({ discordMessageId }) => discordMessageId))
+}
+
+function idsOf(messages: BackfilledMessage[]) {
+  return messages.map(({ discordMessageId }) => discordMessageId)
+}
+
+async function sweepAndBackfill(
+  channel: SweptChannel,
+  context: OwnerContext,
+  {
+    fetchChannelHistory,
+    messages,
+  }: Pick<
+    ReturnType<typeof discordHolding>,
+    'fetchChannelHistory' | 'messages'
+  >,
+  { pageLimit }: { pageLimit?: number } = {}
+) {
+  const { channelIds } = await atADistinctInstant(() =>
+    sweep(context, [lastMessageIn(channel, messages.at(-1)?.discordMessageId)])
+  )
+
+  for (const channelId of channelIds) {
+    await atADistinctInstant(() =>
+      runChannelBackfill({ channelId, fetchChannelHistory, pageLimit }, context)
+    )
+  }
+
+  return channelIds
+}
+
+async function archive(thread: SweptChannel, context: OwnerContext) {
+  await atADistinctInstant(() =>
+    fromSuccess(recordChannelArchiving)(
+      { discordChannelId: thread.discordChannelId },
+      context
+    )
+  )
+}
+
+async function reconnectWithoutActiveThreads(context: OwnerContext) {
+  await connectGateway(context)
+  await atADistinctInstant(() =>
+    fromSuccess(reconcileThreadArchivings)(
+      { activeThreadDiscordChannelIds: [] },
+      context
+    )
+  )
+}
+
+async function sweepTheArchived(
+  thread: SweptChannel,
+  context: OwnerContext,
+  { fetchChannelHistory }: ReturnType<typeof discordHolding>
+) {
+  const { channelIds } = await atADistinctInstant(() => sweep(context, []))
+
+  if (channelIds.includes(thread.id)) {
+    await atADistinctInstant(() =>
+      runChannelBackfill({ channelId: thread.id, fetchChannelHistory }, context)
+    )
+  }
+
+  return channelIds
+}
+
+async function recordSweepCompletion({
+  createdAt = new Date().toISOString(),
+  queuedChannelCount,
+}: {
+  createdAt?: string
+  queuedChannelCount: number
+}) {
+  const sweep = await db()
+    .insertInto('backfillSweeps')
+    .values({ createdAt, id: newId() })
+    .returning('id')
+    .executeTakeFirstOrThrow()
+
+  await db()
+    .insertInto('backfillSweepCompletions')
+    .values({
+      backfillSweepId: sweep.id,
+      checkedChannelCount: 1,
+      createdAt,
+      id: newId(),
+      queuedChannelCount,
+    })
+    .execute()
+}
+
+function askedAfter({ requests }: ReturnType<typeof discordHolding>) {
+  return requests.map(({ afterDiscordMessageId }) => afterDiscordMessageId)
+}
+
+async function createChannelCaughtUpWith(
+  messages: BackfilledMessage[],
+  { isThread = 0 }: { isThread?: number } = {}
+) {
+  const guild = await createGuild()
+  const context = ownerContextFor(guild)
+  const channel = await createChannel({ guildId: guild.id, isThread })
+  const discord = discordHolding(messages)
+
+  await sweepAndBackfill(channel, context, discord)
+
+  discord.requests.length = 0
+
+  return { channel, context, discord, guild }
+}
+
 describe('runBackfillSweep', () => {
+  beforeEach(async () => {
+    await connectGateway(ownerContextFor(await createGuild()))
+  })
+
+  it('brings back the whole history of a channel that heard a live message before its first backfill', async () => {
+    const guild = await createGuild()
+    const context = ownerContextFor(guild)
+    const channel = await createChannel({ guildId: guild.id })
+    const messages = consecutiveMessages(3)
+
+    await hearLive(channel, messages[2], context)
+    await sweepAndBackfill(channel, context, discordHolding(messages))
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(messages))
+  })
+
+  it('brings back what a drop hid even when a live message landed before the sweep', async () => {
+    const [before, missed, live] = consecutiveMessages(3)
+    const { channel, context, discord } = await createChannelCaughtUpWith([
+      before,
+    ])
+
+    await dropGateway(context)
+    discord.messages.push(missed, live)
+    await connectGateway(context)
+    await hearLive(channel, live, context)
+    await sweepAndBackfill(channel, context, discord)
+
+    expect(await storedMessageIdsOf(channel)).toEqual(
+      idsOf([before, missed, live])
+    )
+    expect(askedAfter(discord)).toEqual([before.discordMessageId])
+  })
+
+  it('brings back the rest of a history whose backfill failed partway before a live message landed', async () => {
+    const guild = await createGuild()
+    const context = ownerContextFor(guild)
+    const channel = await createChannel({ guildId: guild.id })
+    const messages = consecutiveMessages(backfillPageSize + 2)
+    const discord = discordHolding(messages.slice(0, -1))
+
+    await sweepAndBackfill(channel, context, {
+      ...discord,
+      fetchChannelHistory: async (request) => {
+        if (discord.requests.length === 1) {
+          throw new Error('Discord answered 500')
+        }
+
+        return await discord.fetchChannelHistory(request)
+      },
+    })
+
+    expect(await storedMessageIdsOf(channel)).toHaveLength(backfillPageSize)
+
+    await hearLive(channel, messages[backfillPageSize + 1], context)
+    await dropGateway(context)
+    await connectGateway(context)
+    await sweepAndBackfill(channel, context, discordHolding(messages))
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(messages))
+  })
+
+  it('brings back what the first of two drops hid when no sweep ran between them', async () => {
+    const [before, missed, live, missedLater, liveLater] =
+      consecutiveMessages(5)
+    const { channel, context, discord } = await createChannelCaughtUpWith([
+      before,
+    ])
+
+    await dropGateway(context)
+    await connectGateway(context)
+    await hearLive(channel, live, context)
+    await dropGateway(context)
+    await connectGateway(context)
+    await hearLive(channel, liveLater, context)
+    discord.messages.push(missed, live, missedLater, liveLater)
+    await sweepAndBackfill(channel, context, discord)
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+  })
+
+  it('brings back a gap whose sweep queued the channel but whose backfill never started', async () => {
+    const [before, missed, live, liveLater] = consecutiveMessages(4)
+    const { channel, context, discord } = await createChannelCaughtUpWith([
+      before,
+    ])
+
+    await dropGateway(context)
+    await connectGateway(context)
+    await hearLive(channel, live, context)
+
+    const { channelIds } = await atADistinctInstant(() =>
+      sweep(context, [lastMessageIn(channel, live.discordMessageId)])
+    )
+
+    expect(channelIds).toEqual([channel.id])
+
+    await hearLive(channel, liveLater, context)
+    await connectGateway(context)
+    discord.messages.push(missed, live, liveLater)
+    await sweepAndBackfill(channel, context, discord)
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+  })
+
+  it('takes no word from a sweep that never recorded which channels it queued', async () => {
+    const [before, missed, live, liveLater] = consecutiveMessages(4)
+    const { channel, context, discord } = await createChannelCaughtUpWith([
+      before,
+    ])
+
+    await dropGateway(context)
+    await connectGateway(context)
+    await hearLive(channel, live, context)
+    await atADistinctInstant(() =>
+      recordSweepCompletion({ queuedChannelCount: 1 })
+    )
+    await hearLive(channel, liveLater, context)
+    await connectGateway(context)
+    discord.messages.push(missed, live, liveLater)
+    await sweepAndBackfill(channel, context, discord)
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+  })
+
+  it('brings back what was missed when the link was already down as the last sweep ran', async () => {
+    const [before, missed, live] = consecutiveMessages(3)
+    const { channel, context, discord } = await createChannelCaughtUpWith([
+      before,
+    ])
+
+    await dropGateway(context)
+
+    expect(await sweepAndBackfill(channel, context, discord)).toEqual([])
+
+    discord.messages.push(missed, live)
+    await hearLive(channel, live, context)
+    await connectGateway(context)
+    await sweepAndBackfill(channel, context, discord)
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+  })
+
+  it('brings back what a revived thread missed while an earlier version was leaving it out', async () => {
+    const guild = await createGuild()
+    const context = ownerContextFor(guild)
+    const thread = await createChannel({ guildId: guild.id, isThread: 1 })
+    const [before, missed, live] = consecutiveMessages(3)
+    const discord = discordHolding([before])
+
+    await atADistinctInstant(() =>
+      fromSuccess(recordChannelArchiving)(
+        { discordChannelId: thread.discordChannelId },
+        context
+      )
+    )
+
+    expect(await sweepAndBackfill(thread, context, discord)).toEqual([
+      thread.id,
+    ])
+
+    await dropGateway(context)
+    discord.messages.push(missed, live)
+    await connectGateway(context)
+    await storeLiveAsAnEarlierVersionDid(thread, live)
+
+    expect(await sweepAndBackfill(thread, context, discord)).toEqual([])
+
+    await dropGateway(context)
+    await connectGateway(context)
+    await atADistinctInstant(() =>
+      fromSuccess(recordChannelUnarchiving)(
+        { discordChannelId: thread.discordChannelId },
+        context
+      )
+    )
+    await sweepAndBackfill(thread, context, discord)
+
+    expect(await storedMessageIdsOf(thread)).toEqual(idsOf(discord.messages))
+  })
+
+  it('works through a history longer than one backfill may read while live messages keep arriving', async () => {
+    const guild = await createGuild()
+    const context = ownerContextFor(guild)
+    const channel = await createChannel({ guildId: guild.id })
+    const messages = consecutiveMessages(backfillPageSize * 2 + 20)
+    const live = messages.slice(-2)
+    const discord = discordHolding(messages.slice(0, -2))
+
+    for (const message of live) {
+      await sweepAndBackfill(channel, context, discord, { pageLimit: 1 })
+      discord.messages.push(message)
+      await hearLive(channel, message, context)
+      await dropGateway(context)
+      await connectGateway(context)
+    }
+
+    await sweepAndBackfill(channel, context, discord, { pageLimit: 1 })
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(messages))
+    expect(askedAfter(discord)).toEqual([
+      '0',
+      messages[backfillPageSize - 1].discordMessageId,
+      messages[backfillPageSize * 2 - 1].discordMessageId,
+    ])
+    expect(await sweepAndBackfill(channel, context, discord)).toEqual([])
+  })
+
+  it('works through a gap longer than one backfill may read without starting it over', async () => {
+    const [before, ...gap] = consecutiveMessages(backfillPageSize + 20)
+    const live = gap[gap.length - 1]
+    const { channel, context, discord } = await createChannelCaughtUpWith([
+      before,
+    ])
+
+    await dropGateway(context)
+    discord.messages.push(...gap)
+    await connectGateway(context)
+    await hearLive(channel, live, context)
+    await sweepAndBackfill(channel, context, discord, { pageLimit: 1 })
+    await dropGateway(context)
+    await connectGateway(context)
+    await sweepAndBackfill(channel, context, discord, { pageLimit: 1 })
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+    expect(askedAfter(discord)).toEqual([
+      before.discordMessageId,
+      gap[backfillPageSize - 1].discordMessageId,
+    ])
+  })
+
+  it('starts over once for a channel whose only backfills never recorded how far they reached', async () => {
+    const guild = await createGuild()
+    const context = ownerContextFor(guild)
+    const channel = await createChannel({ guildId: guild.id })
+    const messages = consecutiveMessages(3)
+    const [, , live] = messages
+    const discord = discordHolding(messages)
+
+    await atADistinctInstant(async () => {
+      const { id } = await db()
+        .insertInto('backfillRuns')
+        .values({ channelId: channel.id, id: newId() })
+        .returning('id')
+        .executeTakeFirstOrThrow()
+
+      await db()
+        .insertInto('backfillRunProgress')
+        .values({
+          backfillRunId: id,
+          fetchedMessageCount: 1,
+          id: newId(),
+          storedMessageCount: 1,
+        })
+        .execute()
+      await db()
+        .insertInto('backfillRunFailures')
+        .values({
+          backfillRunId: id,
+          errorMessage: 'Discord answered 500',
+          id: newId(),
+        })
+        .execute()
+    })
+    await hearLive(channel, live, context)
+    await sweepAndBackfill(channel, context, discord)
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(messages))
+    expect(askedAfter(discord)).toEqual(['0'])
+    expect(await sweepAndBackfill(channel, context, discord)).toEqual([])
+  })
+
+  it('trusts a finished backfill that never recorded how far it reached', async () => {
+    const guild = await createGuild()
+    const context = ownerContextFor(guild)
+    const channel = await createChannel({ guildId: guild.id })
+    const [before, missed, live] = consecutiveMessages(3)
+    const discord = discordHolding([before])
+
+    await hearLive(channel, before, context)
+    await atADistinctInstant(() =>
+      recordCompletedBackfillRunFor(channel.id, new Date().toISOString())
+    )
+    await dropGateway(context)
+    await connectGateway(context)
+
+    expect(await sweepAndBackfill(channel, context, discord)).toEqual([])
+
+    await dropGateway(context)
+    discord.messages.push(missed, live)
+    await connectGateway(context)
+    await hearLive(channel, live, context)
+    await sweepAndBackfill(channel, context, discord)
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+    expect(askedAfter(discord)).toEqual([before.discordMessageId])
+  })
+
+  it('leaves alone a channel that only heard live messages while the link was up', async () => {
+    const [before, live, liveLater] = consecutiveMessages(3)
+    const { channel, context, discord } = await createChannelCaughtUpWith([
+      before,
+    ])
+
+    for (const message of [live, liveLater]) {
+      discord.messages.push(message)
+      await hearLive(channel, message, context)
+
+      expect(await sweepAndBackfill(channel, context, discord)).toEqual([])
+
+      await dropGateway(context)
+      await connectGateway(context)
+
+      const rowsBefore = await countEveryRow()
+
+      expect(await sweepAndBackfill(channel, context, discord)).toEqual([])
+      expect(await countEveryRow()).toBe(rowsBefore + 2)
+    }
+  })
+
+  it('takes the word of a sweep that queued other channels for the ones it left alone', async () => {
+    const [before, live] = consecutiveMessages(2)
+    const { channel, context, discord, guild } =
+      await createChannelCaughtUpWith([before])
+    const neverRan = await createChannel({ guildId: guild.id })
+
+    await dropGateway(context)
+    await connectGateway(context)
+
+    const { channelIds } = await atADistinctInstant(() =>
+      sweep(context, [lastMessageIn(channel, before.discordMessageId)])
+    )
+
+    expect(channelIds).toEqual([neverRan.id])
+
+    discord.messages.push(live)
+    await hearLive(channel, live, context)
+    await dropGateway(context)
+    await connectGateway(context)
+
+    expect(await sweepAndBackfill(channel, context, discord)).toEqual([
+      neverRan.id,
+    ])
+  })
+
+  it('leaves alone a channel whose backfill finished after the link dropped under it', async () => {
+    const guild = await createGuild()
+    const context = ownerContextFor(guild)
+    const channel = await createChannel({ guildId: guild.id })
+    const discord = discordHolding(consecutiveMessages(3))
+
+    await sweepAndBackfill(channel, context, {
+      ...discord,
+      fetchChannelHistory: async (request) => {
+        await dropGateway(context)
+
+        return await discord.fetchChannelHistory(request)
+      },
+    })
+    await connectGateway(context)
+
+    expect(await sweepAndBackfill(channel, context, discord)).toEqual([])
+  })
+
+  it('leaves alone a channel backfilled and swept while the link was down', async () => {
+    const guild = await createGuild()
+    const context = ownerContextFor(guild)
+    const channel = await createChannel({ guildId: guild.id })
+    const discord = discordHolding(consecutiveMessages(3))
+
+    await dropGateway(context)
+
+    expect(await sweepAndBackfill(channel, context, discord)).toEqual([
+      channel.id,
+    ])
+    expect(await sweepAndBackfill(channel, context, discord)).toEqual([])
+
+    await connectGateway(context)
+
+    expect(await sweepAndBackfill(channel, context, discord)).toEqual([])
+  })
+
+  it('queues a channel holding an untrusted live message even when the listing has not caught up with it', async () => {
+    const [before, live] = consecutiveMessages(2)
+    const { channel, context } = await createChannelCaughtUpWith([before])
+
+    await dropGateway(context)
+    await connectGateway(context)
+    await hearLive(channel, live, context)
+
+    const { channelIds } = await sweep(context, [
+      lastMessageIn(channel, before.discordMessageId),
+    ])
+
+    expect(channelIds).toEqual([channel.id])
+  })
+
+  it('distrusts a live message stored in the very instant the link dropped', async () => {
+    const [before, missed, live] = consecutiveMessages(3)
+    const { channel, context, discord } = await createChannelCaughtUpWith([
+      before,
+    ])
+
+    await atADistinctInstant(async () => {
+      const createdAt = new Date().toISOString()
+
+      await db()
+        .insertInto('gatewayDisconnections')
+        .values({ createdAt, id: newId() })
+        .execute()
+      await createMessage({
+        channelId: channel.id,
+        discordCreatedAt: live.discordCreatedAt,
+        discordMessageId: live.discordMessageId,
+        recordedAt: createdAt,
+      })
+    })
+    await connectGateway(context)
+    discord.messages.push(missed, live)
+    await sweepAndBackfill(channel, context, discord)
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+  })
+
+  it('takes the link as down when it dropped in the very instant it came up', async () => {
+    const [before, missed, live] = consecutiveMessages(3)
+    const { channel, context, discord } = await createChannelCaughtUpWith([
+      before,
+    ])
+
+    await atADistinctInstant(async () => {
+      const createdAt = new Date().toISOString()
+
+      await db()
+        .insertInto('gatewayConnections')
+        .values({ createdAt, id: newId() })
+        .execute()
+      await db()
+        .insertInto('gatewayDisconnections')
+        .values({ createdAt, id: newId() })
+        .execute()
+    })
+
+    expect(await sweepAndBackfill(channel, context, discord)).toEqual([])
+
+    discord.messages.push(missed, live)
+    await hearLive(channel, live, context)
+    await connectGateway(context)
+    await sweepAndBackfill(channel, context, discord)
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+  })
+
+  it.each([
+    {
+      ending: 'failed',
+      finalRun: (thread: SweptChannel, context: OwnerContext) =>
+        runChannelBackfill(
+          {
+            channelId: thread.id,
+            fetchChannelHistory: async () => {
+              throw new Error('Discord answered 500')
+            },
+          },
+          context
+        ),
+    },
+    {
+      ending: 'stopped at the page limit',
+      finalRun: (
+        thread: SweptChannel,
+        context: OwnerContext,
+        { fetchChannelHistory }: ReturnType<typeof discordHolding>
+      ) =>
+        runChannelBackfill(
+          { channelId: thread.id, fetchChannelHistory, pageLimit: 1 },
+          context
+        ),
+    },
+    {
+      ending: 'never ended',
+      finalRun: (thread: SweptChannel) =>
+        recordBackfillRunFor(thread.id, new Date().toISOString()),
+    },
+  ])(
+    'goes back to an archived thread whose final backfill $ending',
+    async ({ finalRun }) => {
+      const [before, ...missed] = consecutiveMessages(backfillPageSize + 2)
+      const { channel, context, discord } = await createChannelCaughtUpWith([
+        before,
+      ])
+
+      await dropGateway(context)
+      discord.messages.push(...missed)
+      await connectGateway(context)
+      await archive(channel, context)
+      await atADistinctInstant(() => sweep(context, []))
+      await atADistinctInstant(async () => {
+        await finalRun(channel, context, discord)
+      })
+      await connectGateway(context)
+
+      expect(await sweepTheArchived(channel, context, discord)).toEqual([
+        channel.id,
+      ])
+      expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+      expect(await sweepTheArchived(channel, context, discord)).toEqual([])
+    }
+  )
+
+  it.each([
+    { answers: [refuseTheHistory], ending: 'was refused' },
+    {
+      answers: [failToAnswer, refuseTheHistory],
+      ending: 'failed and then was refused',
+    },
+    {
+      answers: [refuseTheHistory, failToAnswer],
+      ending: 'was refused and then failed in a run already waiting',
+    },
+  ])(
+    'leaves an archived thread alone once its final backfill $ending',
+    async ({ answers }) => {
+      const { channel, context } = await createChannelCaughtUpWith(
+        consecutiveMessages(1)
+      )
+
+      await archive(channel, context)
+
+      expect((await sweep(context, [])).channelIds).toEqual([channel.id])
+
+      for (const fetchChannelHistory of answers) {
+        await atADistinctInstant(() =>
+          runChannelBackfill(
+            { channelId: channel.id, fetchChannelHistory },
+            context
+          )
+        )
+      }
+
+      await connectGateway(context)
+
+      expect((await sweep(context, [])).channelIds).toEqual([])
+    }
+  )
+
+  it('gives a thread refused before it archived one final backfill', async () => {
+    const { channel, context, discord } = await createChannelCaughtUpWith(
+      consecutiveMessages(1)
+    )
+
+    await atADistinctInstant(() =>
+      runChannelBackfill(
+        { channelId: channel.id, fetchChannelHistory: refuseTheHistory },
+        context
+      )
+    )
+    await archive(channel, context)
+
+    expect(await sweepTheArchived(channel, context, discord)).toEqual([
+      channel.id,
+    ])
+  })
+
+  it('writes nothing on later reconnects about a thread deleted while the bot was away', async () => {
+    const guild = await createGuild()
+    const context = ownerContextFor(guild)
+    const thread = await createChannel({ guildId: guild.id, isThread: 1 })
+    const reconnect = async () => {
+      await reconnectWithoutActiveThreads(context)
+
+      return await sweepTheArchived(thread, context, {
+        ...discordHolding([]),
+        fetchChannelHistory: refuseTheHistory,
+      })
+    }
+
+    expect(await reconnect()).toEqual([thread.id])
+
+    for (const laterReconnect of ['first', 'second']) {
+      const rowsBefore = await countEveryRow()
+
+      expect(await reconnect(), laterReconnect).toEqual([])
+      expect(await countEveryRow(), laterReconnect).toBe(rowsBefore + 3)
+    }
+  })
+
+  it('brings back what a refused thread missed once it is revived with access restored', async () => {
+    const [before, missed, live] = consecutiveMessages(3)
+    const { channel, context, discord } = await createChannelCaughtUpWith([
+      before,
+    ])
+
+    await dropGateway(context)
+    discord.messages.push(missed, live)
+    await connectGateway(context)
+    await archive(channel, context)
+    await sweepTheArchived(channel, context, {
+      ...discord,
+      fetchChannelHistory: refuseTheHistory,
+    })
+
+    expect(await sweepTheArchived(channel, context, discord)).toEqual([])
+
+    await atADistinctInstant(() =>
+      fromSuccess(recordChannelUnarchiving)(
+        { discordChannelId: channel.discordChannelId },
+        context
+      )
+    )
+    await hearLive(channel, live, context)
+    await connectGateway(context)
+    await sweepAndBackfill(channel, context, discord)
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+  })
+
+  it.each([
+    {
+      ending: 'was refused',
+      finalAnswer: () => refuseTheHistory,
+    },
+    {
+      ending: 'completed',
+      finalAnswer: ({
+        fetchChannelHistory,
+      }: ReturnType<typeof discordHolding>) => fetchChannelHistory,
+    },
+  ])(
+    'brings back what a thread missed when all that showed it revived was a live message, after its final backfill $ending',
+    async ({ finalAnswer }) => {
+      const [before, missed, live] = consecutiveMessages(3)
+      const { channel, context, discord } = await createChannelCaughtUpWith(
+        [before],
+        { isThread: 1 }
+      )
+
+      await dropGateway(context)
+      await reconnectWithoutActiveThreads(context)
+      await sweepTheArchived(channel, context, {
+        ...discord,
+        fetchChannelHistory: finalAnswer(discord),
+      })
+
+      await dropGateway(context)
+      discord.messages.push(missed)
+      await reconnectWithoutActiveThreads(context)
+
+      expect(await sweepTheArchived(channel, context, discord)).toEqual([])
+
+      discord.messages.push(live)
+      await hearLive(channel, live, context, { isThread: true })
+      await archive(channel, context)
+      await reconnectWithoutActiveThreads(context)
+
+      expect(await sweepTheArchived(channel, context, discord)).toEqual([
+        channel.id,
+      ])
+      expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+      expect(await sweepTheArchived(channel, context, discord)).toEqual([])
+    }
+  )
+
+  it('brings back what a thread missed while its channel was hidden, though Discord never archived it until later', async () => {
+    const [before, missed, live] = consecutiveMessages(3)
+    const { channel, context, discord } = await createChannelCaughtUpWith(
+      [before],
+      { isThread: 1 }
+    )
+
+    discord.messages.push(missed)
+    await reconnectWithoutActiveThreads(context)
+    await sweepTheArchived(channel, context, {
+      ...discord,
+      fetchChannelHistory: refuseTheHistory,
+    })
+
+    discord.messages.push(live)
+    await hearLive(channel, live, context, { isThread: true })
+    await dropGateway(context)
+    await reconnectWithoutActiveThreads(context)
+    await sweepTheArchived(channel, context, discord)
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+  })
+
+  it('lets no sweep vouch for an archived thread whose final backfill failed', async () => {
+    const [before, missed, live] = consecutiveMessages(3)
+    const { channel, context, discord } = await createChannelCaughtUpWith([
+      before,
+    ])
+
+    await dropGateway(context)
+    discord.messages.push(missed, live)
+    await connectGateway(context)
+    await archive(channel, context)
+    await atADistinctInstant(() => sweep(context, []))
+    await atADistinctInstant(() =>
+      runChannelBackfill(
+        {
+          channelId: channel.id,
+          fetchChannelHistory: async () => {
+            throw new Error('Discord answered 500')
+          },
+        },
+        context
+      )
+    )
+    await atADistinctInstant(() => sweep(context, []))
+    await hearLive(channel, live, context)
+    await fromSuccess(runChannelBackfill)(
+      {
+        channelId: channel.id,
+        fetchChannelHistory: discord.fetchChannelHistory,
+      },
+      context
+    )
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+  })
+
+  it('takes no word on an archived thread from a sweep an earlier version left it out of', async () => {
+    const [before, missed, live] = consecutiveMessages(3)
+    const { channel, context, discord } = await createChannelCaughtUpWith([
+      before,
+    ])
+
+    await dropGateway(context)
+    discord.messages.push(missed, live)
+    await connectGateway(context)
+    await archive(channel, context)
+    await atADistinctInstant(() =>
+      recordBackfillRunFor(channel.id, new Date().toISOString())
+    )
+    await atADistinctInstant(() =>
+      recordSweepCompletion({ queuedChannelCount: 0 })
+    )
+    await hearLive(channel, live, context)
+    await connectGateway(context)
+    await sweepTheArchived(channel, context, discord)
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+  })
+
+  it('takes no word on an archived thread from the sweep that left it out, even for a run already waiting', async () => {
+    const [before, missed, live] = consecutiveMessages(3)
+    const { channel, context, discord } = await createChannelCaughtUpWith([
+      before,
+    ])
+
+    await archive(channel, context)
+    await sweepTheArchived(channel, context, discord)
+    await dropGateway(context)
+    discord.messages.push(missed, live)
+    await connectGateway(context)
+    await storeLiveAsAnEarlierVersionDid(channel, live)
+
+    expect(await atADistinctInstant(() => sweep(context, []))).toMatchObject({
+      channelIds: [],
+    })
+
+    await atADistinctInstant(() =>
+      runChannelBackfill(
+        {
+          channelId: channel.id,
+          fetchChannelHistory: discord.fetchChannelHistory,
+        },
+        context
+      )
+    )
+    await connectGateway(context)
+    await atADistinctInstant(() =>
+      fromSuccess(recordChannelUnarchiving)(
+        { discordChannelId: channel.discordChannelId },
+        context
+      )
+    )
+    await sweepAndBackfill(channel, context, discord)
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+  })
+
+  it('takes no word on a thread from a sweep that started in the very instant it was revived', async () => {
+    const [before, missed, live] = consecutiveMessages(3)
+    const { channel, context, discord } = await createChannelCaughtUpWith([
+      before,
+    ])
+
+    await archive(channel, context)
+    await dropGateway(context)
+    discord.messages.push(missed, live)
+    await connectGateway(context)
+    await atADistinctInstant(async () => {
+      const createdAt = new Date().toISOString()
+
+      await recordSweepCompletion({ createdAt, queuedChannelCount: 0 })
+      await db()
+        .insertInto('channelUnarchivings')
+        .values({ channelId: channel.id, createdAt, id: newId() })
+        .execute()
+    })
+    await hearLive(channel, live, context)
+    await sweepAndBackfill(channel, context, discord)
+
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf(discord.messages))
+  })
+
+  it('distrusts every live message since a backfill that started in the very instant the bot connected', async () => {
+    const guild = await createGuild()
+    const context = ownerContextFor(guild)
+    const channel = await createChannel({ guildId: guild.id })
+    const [before, missed, live] = consecutiveMessages(3)
+
+    await hearLive(channel, before, context)
+    await atADistinctInstant(async () => {
+      const createdAt = new Date().toISOString()
+
+      await db()
+        .insertInto('gatewayConnections')
+        .values({ createdAt, id: newId() })
+        .execute()
+      await recordCompletedBackfillRunFor(channel.id, createdAt)
+    })
+    await hearLive(channel, live, context)
+    await sweepAndBackfill(
+      channel,
+      context,
+      discordHolding([before, missed, live])
+    )
+
+    expect(await storedMessageIdsOf(channel)).toEqual(
+      idsOf([before, missed, live])
+    )
+  })
+
   it('refuses a context that cannot read messages', async () => {
     const guild = await createGuild()
     const result = await runBackfillSweep(
@@ -3322,11 +4518,14 @@ describe('runBackfillSweep', () => {
 
     expect(swept.channelIds).toEqual([behind.id])
 
-    const { completions } = await sweepTelemetryOf(swept.backfillSweepId)
+    const { completions, queuedChannels } = await sweepTelemetryOf(
+      swept.backfillSweepId
+    )
 
     expect(completions).toHaveLength(1)
     expect(completions[0].checkedChannelCount).toBe(2)
     expect(completions[0].queuedChannelCount).toBe(1)
+    expect(queuedChannels).toEqual([{ channelId: behind.id }])
 
     const { storedMessageCount } = await backfill(behind, context, [missed])
 
@@ -3537,6 +4736,118 @@ describe('runBackfillSweep', () => {
   })
 })
 
+describe('backfillChannel', () => {
+  function answeringInTurn(answers: FetchChannelHistory[]) {
+    const requests: string[] = []
+    const fetchChannelHistory: FetchChannelHistory = async (request) => {
+      const answer = answers[Math.min(requests.length, answers.length - 1)]
+
+      requests.push(request.discordChannelId)
+
+      return await answer(request)
+    }
+
+    return { fetchChannelHistory, requests }
+  }
+
+  async function runEverythingQueued() {
+    vi.useFakeTimers({ toFake: ['setTimeout'] })
+
+    const gaveUp = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const runner = makeSchedulerRunner([])
+
+    runner.start()
+    await vi.advanceTimersByTimeAsync(60_000)
+    await runner.stop()
+    vi.useRealTimers()
+
+    const timesGivenUp = gaveUp.mock.calls.length
+
+    gaveUp.mockRestore()
+
+    return { timesGivenUp }
+  }
+
+  it.each([
+    {
+      answers: [failToAnswer],
+      attempts: 5,
+      story: 'fails every time',
+      timesGivenUp: 1,
+    },
+    {
+      answers: [refuseTheHistory],
+      attempts: 1,
+      story: 'is refused',
+      timesGivenUp: 0,
+    },
+    {
+      answers: [failToAnswer, refuseTheHistory],
+      attempts: 2,
+      story: 'fails and then is refused',
+      timesGivenUp: 0,
+    },
+  ])(
+    'asks Discord $attempts time(s) for a history that $story',
+    async ({ answers, attempts, timesGivenUp }) => {
+      const guild = await configuredGuild()
+      const channel = await createChannel({ guildId: guild.id })
+      const { fetchChannelHistory, requests } = answeringInTurn(answers)
+
+      backfillChannel.enqueue({ channelId: channel.id, fetchChannelHistory })
+
+      expect(await runEverythingQueued()).toEqual({ timesGivenUp })
+      expect(requests).toHaveLength(attempts)
+    }
+  )
+
+  it('asks once per sweep about a channel Discord refuses, and clears it when access returns', async () => {
+    const [missed] = consecutiveMessages(1)
+    const guild = await configuredGuild()
+    const context = ownerContextFor(guild)
+    const name = `channel-${randomUUID()}`
+    const channel = await createChannel({ guildId: guild.id, name })
+    const discord = discordHolding([missed])
+    const requests: string[] = []
+    let refusing = true
+    const reconnect = async () => {
+      await connectGateway(context)
+      requests.length = 0
+      backfillIngestedChannels.enqueue({
+        fetchChannelHistory: async (request) => {
+          if (request.discordChannelId !== channel.discordChannelId) return []
+
+          requests.push(request.discordChannelId)
+
+          return refusing
+            ? await refuseTheHistory(request)
+            : await discord.fetchChannelHistory(request)
+        },
+        fetchLastMessageIds: async () => [
+          lastMessageIn(channel, missed.discordMessageId),
+        ],
+      })
+      await runEverythingQueued()
+
+      const { ingestion } = await fromSuccess(readIngestionStatus)({}, context)
+
+      return {
+        failed: ingestion.backfill.failedChannelNames.includes(name),
+        requestCount: requests.length,
+      }
+    }
+
+    expect(await reconnect()).toEqual({ failed: true, requestCount: 1 })
+    expect(await reconnect()).toEqual({ failed: true, requestCount: 1 })
+
+    refusing = false
+
+    expect(await reconnect()).toEqual({ failed: false, requestCount: 1 })
+    expect(await storedMessageIdsOf(channel)).toEqual(idsOf([missed]))
+    expect(await reconnect()).toEqual({ failed: false, requestCount: 0 })
+  })
+})
+
 describe('backfillIngestedChannels', () => {
   it('asks the scheduler to keep only one waiting sweep', () => {
     expect(backfillIngestedChannels.dedupe).toBe(true)
@@ -3544,6 +4855,9 @@ describe('backfillIngestedChannels', () => {
 
   it('enqueues a backfill for each channel the sweep queued and for no other', async () => {
     const guild = await configuredGuild()
+
+    await connectGateway(ownerContextFor(guild))
+
     const caughtUp = await createCaughtUpChannel(guild, ownerContextFor(guild))
     const neverRan = await createChannel({ guildId: guild.id })
     const { fetchChannelHistory } = fakeChannelHistory([])

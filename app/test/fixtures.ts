@@ -680,6 +680,51 @@ async function createBusyChannelHistory({
       errorMessage: 'Missing Access',
     }))
 
+  const backfillRunAdvances = backfillRuns.flatMap((run) =>
+    [1, 2].map(() => ({
+      id: newId(),
+      backfillRunId: run.id,
+      reachedDiscordMessageId: snowflake(),
+      createdAt: run.createdAt,
+    }))
+  )
+  const daysOfHistory = Array.from(
+    { length: runsPerChannel },
+    (_, day) => day * 1440
+  )
+  const gatewayDisconnections = daysOfHistory.map((minutes) => ({
+    id: newId(),
+    createdAt: busyGuildInstant(minutes + 1000),
+  }))
+  const gatewayConnections = daysOfHistory.map((minutes) => ({
+    id: newId(),
+    createdAt: busyGuildInstant(minutes + 1001),
+  }))
+  const backfillSweeps = daysOfHistory.map((minutes) => ({
+    id: newId(),
+    createdAt: busyGuildInstant(minutes + 1002),
+  }))
+  const channelIdsQueuedBy = (sweepIndex: number) =>
+    channelIds.filter(
+      (_, channelIndex) => (channelIndex + sweepIndex) % 10 === 0
+    )
+  const backfillSweepCompletions = backfillSweeps.map((sweep, sweepIndex) => ({
+    id: newId(),
+    backfillSweepId: sweep.id,
+    checkedChannelCount: channelIds.length,
+    queuedChannelCount: channelIdsQueuedBy(sweepIndex).length,
+    createdAt: sweep.createdAt,
+  }))
+  const backfillSweepQueuedChannels = backfillSweeps.flatMap(
+    (sweep, sweepIndex) =>
+      channelIdsQueuedBy(sweepIndex).map((channelId) => ({
+        id: newId(),
+        backfillSweepId: sweep.id,
+        channelId,
+        createdAt: sweep.createdAt,
+      }))
+  )
+
   const channelTopicChanges = channelIds.flatMap((channelId, channelIndex) =>
     [0, ...(channelIndex % 2 === 0 ? [2] : [])].map((step) => ({
       id: newId(),
@@ -793,6 +838,28 @@ async function createBusyChannelHistory({
       for (const batch of inBatches(backfillRunProgress)) {
         await trx.insertInto('backfillRunProgress').values(batch).execute()
       }
+
+      for (const batch of inBatches(backfillRunAdvances)) {
+        await trx.insertInto('backfillRunAdvances').values(batch).execute()
+      }
+
+      await trx
+        .insertInto('gatewayDisconnections')
+        .values(gatewayDisconnections)
+        .execute()
+      await trx
+        .insertInto('gatewayConnections')
+        .values(gatewayConnections)
+        .execute()
+      await trx.insertInto('backfillSweeps').values(backfillSweeps).execute()
+      await trx
+        .insertInto('backfillSweepCompletions')
+        .values(backfillSweepCompletions)
+        .execute()
+      await trx
+        .insertInto('backfillSweepQueuedChannels')
+        .values(backfillSweepQueuedChannels)
+        .execute()
 
       await trx
         .insertInto('backfillRunCompletions')

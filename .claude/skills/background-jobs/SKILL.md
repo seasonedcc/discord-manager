@@ -54,22 +54,20 @@ An **unregistered `makeCronJob` never ticks**. Its timer is created from the arr
 
 The drain loop retries thrown errors and nothing else. A job that catches, records, and returns has told the scheduler the work succeeded: no retry, and a request that will read as pending until its silence window turns that into a lie (load `integration-telemetry` for the reading side).
 
-`runChannelBackfill` in `app/business/ingestion.server.ts` is the shape:
+The exception is an error no retry can help, which records its outcome and returns. `runChannelBackfill` in `app/business/ingestion.server.ts` does both — a history Discord refuses is recorded as a failure and a refusal, and anything else is re-thrown:
 
 ```typescript
 try {
   // fetch pages, store them, record progress
 } catch (error) {
-  await db()
-    .insertInto('backfillRunFailures')
-    .values({
-      backfillRunId: run.id,
-      errorMessage: error instanceof Error ? error.message : String(error),
-      id: newId(),
-    })
-    .execute()
+  const wasRefused = error instanceof ChannelHistoryRefusedError
 
-  throw error
+  // in one transaction: the backfillRunFailures row, and the
+  // backfillRunRefusals row when it was refused
+
+  if (!wasRefused) throw error
+
+  return { backfillRunId: run.id, outcome: 'refused' as const /* … */ }
 }
 ```
 
@@ -101,7 +99,7 @@ Enqueueing from inside another job happens to be safe — the drain is already r
 
 Every job runs under the assumption that it will run again. Retries do it, and so does a daemon restart that re-triggers whatever enqueued the job in the first place.
 
-In an append-only store the check is an event-existence check: the events already written say what has been done. `recordMessage` is the canonical form — insert with `onConflict(doNothing)`, and when nothing came back, read the existing row and return `already_ingested` instead of recording a second revision. `runChannelBackfill` shows the cursor variant: the newest message already stored *is* the resume point, so a retry re-fetches from where the last attempt stopped rather than from the beginning.
+In an append-only store the check is an event-existence check: the events already written say what has been done. `recordMessage` is the canonical form — insert with `onConflict(doNothing)`, and when nothing came back, read the existing row and return `already_ingested` instead of recording a second revision. `runChannelBackfill` shows the cursor variant: each page records how far it reached in the transaction that stores it, so a retry resumes where the last attempt stopped rather than at the beginning. The newest message stored is *not* a resume point, because live messages land in the same table: a cursor must come from events that vouch for everything before it, as `backfillCursorOf` derives it.
 
 Never guard with a boolean column, and never derive "already done" from anything but the events.
 
@@ -121,7 +119,7 @@ A value Discord can change while the job waits is not payload either. A deduped 
 
 A discovery job finds the units of work and enqueues one child per unit; the child is idempotent for its own unit. The discovery job holds the queue for as long as its query takes and no longer, and one unit failing retries alone.
 
-`backfillIngestedChannels` and `backfillChannel` in `app/business/ingestion.server.ts` are the worked example. The parent asks Discord which channels hold something new and enqueues one `backfillChannel` for each channel that may be missing history; it is declared `{ dedupe: true }` so a reconnect storm cannot stack sweeps behind each other. Its trigger today is a gateway event, not a clock: `handleGatewayConnected` in `app/ingest/gateway.server.ts` enqueues it after recording the connection and the channel snapshots. `makeCronJob` is the right parent instead when the trigger is genuinely a clock rather than something the daemon observed.
+`backfillIngestedChannels` and `backfillChannel` in `app/business/ingestion.server.ts` are the worked example. The parent asks Discord which channels hold something new, records the ones it queues so that a daemon killed before their runs does not take them for checked, and enqueues one `backfillChannel` for each channel that may be missing history; it is declared `{ dedupe: true }` so a reconnect storm cannot stack sweeps behind each other. A `backfillChannel` that stops at the page limit enqueues itself again, which puts the rest of a long history behind every channel already waiting instead of holding the queue. The sweep's trigger today is a gateway event, not a clock: `handleGatewayConnected` in `app/ingest/gateway.server.ts` records the connection before it asks Discord anything, and enqueues the sweep after the channel snapshots. `makeCronJob` is the right parent instead when the trigger is genuinely a clock rather than something the daemon observed.
 
 ## When not to use the scheduler
 

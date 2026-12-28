@@ -1,3 +1,4 @@
+import type { Result } from 'composable-functions'
 import type {
   Client,
   Emoji,
@@ -6,10 +7,18 @@ import type {
   MessageReaction,
   PartialMessage,
 } from 'discord.js'
-import { Events, MessageFlags, MessageType, ReactionType } from 'discord.js'
+import {
+  DiscordAPIError,
+  Events,
+  MessageFlags,
+  MessageType,
+  RESTJSONErrorCodes,
+  ReactionType,
+} from 'discord.js'
 import type { z } from 'zod'
 import { ownerContext } from '~/business/auth.server'
 import {
+  ChannelHistoryRefusedError,
   type FetchChannelHistory,
   type FetchLastMessageIds,
   gatewayHeartbeatIntervalMinutes,
@@ -292,20 +301,47 @@ async function handleReactionsCleared(clearing: ObservedReactionClearing) {
   return { bookmark, reactions }
 }
 
+async function recordedOrStopTheDaemon<Recorded>(
+  whatHappened: string,
+  recording: Promise<Result<Recorded>>
+) {
+  const result = await recording
+
+  if (!result.success) {
+    console.error(
+      `${whatHappened}, but the store could not record it, so the ingest daemon is stopping. Check that the disk has room and that the store file can be written, then start it again with pnpm run ingest: the next start records its own connection and brings back what was missed.`,
+      ...result.errors
+    )
+    process.exit(1)
+  }
+
+  return result.data
+}
+
 async function handleGatewayConnected({
-  activeThreadDiscordChannelIds,
-  channels,
+  botDiscordUserId,
+  fetchActiveThreadDiscordChannelIds,
   fetchChannelHistory,
   fetchLastMessageIds,
+  observeChannels,
 }: {
-  activeThreadDiscordChannelIds?: string[]
-  channels: ObservedChannel[]
+  botDiscordUserId?: string
+  fetchActiveThreadDiscordChannelIds: () => Promise<string[] | undefined>
   fetchChannelHistory: FetchChannelHistory
   fetchLastMessageIds: FetchLastMessageIds
+  observeChannels: () => ObservedChannel[]
 }) {
-  const connection = await recordGatewayConnection({}, ownerContext())
+  const connection = await recordedOrStopTheDaemon(
+    'The bot connected to Discord',
+    recordGatewayConnection({}, ownerContext())
+  )
 
-  for (const channel of channels) {
+  await handleGatewayIdentified(botDiscordUserId)
+
+  const activeThreadDiscordChannelIds =
+    await fetchActiveThreadDiscordChannelIds()
+
+  for (const channel of observeChannels()) {
     await handleChannelSnapshot(channel)
   }
 
@@ -328,7 +364,10 @@ async function handleGatewayIdentified(botDiscordUserId: string | undefined) {
 }
 
 async function handleGatewayDisconnected() {
-  return await recordGatewayDisconnection({}, ownerContext())
+  return await recordedOrStopTheDaemon(
+    'The bot lost its connection to Discord',
+    recordGatewayDisconnection({}, ownerContext())
+  )
 }
 
 async function handleGatewayHeartbeat() {
@@ -344,8 +383,28 @@ function startGatewayHeartbeat(gatewayLinkIsUp: () => boolean) {
   return () => clearInterval(timer)
 }
 
-function makeChannelHistoryFetcher(client: Client): FetchChannelHistory {
-  return async ({ afterDiscordMessageId, discordChannelId, limit }) => {
+const historyRefusalCodes: (number | string)[] = [
+  RESTJSONErrorCodes.UnknownChannel,
+  RESTJSONErrorCodes.MissingAccess,
+  RESTJSONErrorCodes.MissingPermissions,
+]
+
+function asChannelHistoryError(error: unknown) {
+  if (!(error instanceof DiscordAPIError)) return error
+  if (!historyRefusalCodes.includes(error.code)) return error
+
+  return new ChannelHistoryRefusedError(error.message)
+}
+
+async function fetchMessagesAfter(
+  client: Client,
+  {
+    afterDiscordMessageId,
+    discordChannelId,
+    limit,
+  }: Parameters<FetchChannelHistory>[0]
+) {
+  try {
     const channel = await client.channels.fetch(discordChannelId)
 
     if (!channel?.isTextBased()) return []
@@ -354,6 +413,16 @@ function makeChannelHistoryFetcher(client: Client): FetchChannelHistory {
       after: afterDiscordMessageId,
       limit,
     })
+
+    return [...messages.values()]
+  } catch (error) {
+    throw asChannelHistoryError(error)
+  }
+}
+
+function makeChannelHistoryFetcher(client: Client): FetchChannelHistory {
+  return async (request) => {
+    const messages = await fetchMessagesAfter(client, request)
 
     return await Promise.all(
       messages.map(async (message) => ({
@@ -446,14 +515,13 @@ function registerGatewayListeners(
   }
 ) {
   async function reconnect() {
-    await handleGatewayIdentified(client.user?.id)
-
     return await handleGatewayConnected({
-      activeThreadDiscordChannelIds:
-        await fetchActiveThreadDiscordChannelIds(client),
-      channels: observableChannels(client),
+      botDiscordUserId: client.user?.id,
+      fetchActiveThreadDiscordChannelIds: () =>
+        fetchActiveThreadDiscordChannelIds(client),
       fetchChannelHistory,
       fetchLastMessageIds,
+      observeChannels: () => observableChannels(client),
     })
   }
 

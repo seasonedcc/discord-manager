@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto'
+import Database from 'better-sqlite3'
 import { fromSuccess } from 'composable-functions'
 import {
   ChannelType,
   Client,
   Collection,
+  DiscordAPIError,
   Events,
+  HTTPError,
   type Message,
   MessageFlags,
   MessageReferenceType,
@@ -12,9 +15,11 @@ import {
   ReactionType,
   Routes,
 } from 'discord.js'
+import { sql } from 'kysely'
 import { ownerContext } from '~/business/auth.server'
 import {
   type BackfilledMessage,
+  ChannelHistoryRefusedError,
   gatewayHeartbeatIntervalMinutes,
   gatewaySilenceThresholdMinutes,
 } from '~/business/ingestion.common'
@@ -22,6 +27,7 @@ import {
   backfillIngestedChannels,
   runChannelBackfill,
 } from '~/business/ingestion.server'
+import { env } from '~/env.server'
 import { newId } from '~/framework/db.server'
 import { makeJob, makeSchedulerRunner } from '~/framework/scheduler.server'
 import { createChannel, createMessage } from '~/test/fixtures'
@@ -592,6 +598,54 @@ describe('handleReactionsCleared', () => {
   })
 })
 
+const activeThreadsUnknown = async () => undefined
+
+const daemonStopped = 'the daemon stopped'
+
+function stoppableDaemon(whenItStops = () => {}) {
+  const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+    whenItStops()
+    throw new Error(daemonStopped)
+  })
+  const report = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+  return {
+    exit,
+    report,
+    restore: () => {
+      exit.mockRestore()
+      report.mockRestore()
+    },
+  }
+}
+
+async function whileTheStoreRefuses(table: string, act: () => Promise<void>) {
+  await sql`
+    create trigger refuse_the_write before insert on ${sql.table(table)}
+    begin select raise(abort, 'database or disk is full'); end
+  `.execute(db())
+
+  try {
+    await act()
+  } finally {
+    await sql`drop trigger refuse_the_write`.execute(db())
+  }
+}
+
+function isSafelyStored(discordMessageId: string) {
+  const store = new Database(env().databasePath, { readonly: true })
+
+  try {
+    return (
+      store
+        .prepare('select 1 from messages where discord_message_id = ?')
+        .get(discordMessageId) !== undefined
+    )
+  } finally {
+    store.close()
+  }
+}
+
 describe('handleGatewayConnected', () => {
   it('records the link, snapshots what it can see and asks for a backfill', async () => {
     await configuredGuild()
@@ -603,18 +657,16 @@ describe('handleGatewayConnected', () => {
       .spyOn(backfillIngestedChannels, 'enqueue')
       .mockImplementation(() => {})
 
-    const result = await handleGatewayConnected({
-      channels: [channel, channelOfAnotherServer],
+    const { gatewayConnectionId } = await handleGatewayConnected({
+      fetchActiveThreadDiscordChannelIds: activeThreadsUnknown,
+      observeChannels: () => [channel, channelOfAnotherServer],
       ...quietDiscord,
     })
-
-    if (!result.success)
-      throw new Error('expected the connection to be recorded')
 
     const connections = await db()
       .selectFrom('gatewayConnections')
       .selectAll()
-      .where('id', '=', result.data.gatewayConnectionId)
+      .where('id', '=', gatewayConnectionId)
       .execute()
 
     expect(connections).toHaveLength(1)
@@ -653,8 +705,8 @@ describe('handleGatewayConnected', () => {
 
     await expect(
       handleGatewayConnected({
-        activeThreadDiscordChannelIds: [],
-        channels: [],
+        fetchActiveThreadDiscordChannelIds: async () => [],
+        observeChannels: () => [],
         ...quietDiscord,
       })
     ).rejects.toThrow('the sweep was asked for')
@@ -663,6 +715,74 @@ describe('handleGatewayConnected', () => {
 
     enqueue.mockRestore()
   })
+
+  it('stops the daemon before anything else when the store refuses the connection', async () => {
+    await configuredGuild()
+    const enqueue = vi
+      .spyOn(backfillIngestedChannels, 'enqueue')
+      .mockImplementation(() => {})
+    const daemon = stoppableDaemon()
+    const fetchActiveThreadDiscordChannelIds = vi.fn(activeThreadsUnknown)
+    const identificationsBefore =
+      await gatewayIdentificationsOfTheConfiguredGuild()
+
+    await whileTheStoreRefuses('gateway_connections', async () => {
+      await expect(
+        handleGatewayConnected({
+          botDiscordUserId: randomUUID(),
+          fetchActiveThreadDiscordChannelIds,
+          observeChannels: () => [],
+          ...quietDiscord,
+        })
+      ).rejects.toThrow(daemonStopped)
+    })
+
+    expect(daemon.exit.mock.calls).toEqual([[1]])
+    expect(daemon.report.mock.calls).toEqual([
+      [
+        expect.stringMatching(
+          /^The bot connected to Discord, .*the ingest daemon is stopping/
+        ),
+        expect.objectContaining({ message: 'database or disk is full' }),
+      ],
+    ])
+    expect(enqueue).not.toHaveBeenCalled()
+    expect(fetchActiveThreadDiscordChannelIds).not.toHaveBeenCalled()
+    expect(await gatewayIdentificationsOfTheConfiguredGuild()).toHaveLength(
+      identificationsBefore.length
+    )
+
+    daemon.restore()
+    enqueue.mockRestore()
+  })
+
+  it.each(['gateway_identifications', 'channels', 'channel_archivings'])(
+    'keeps the daemon running and still sweeps when the store refuses a later write to %s',
+    async (table) => {
+      await configuredGuild()
+      const thread = observedChannel({ isThread: true })
+      const enqueue = vi
+        .spyOn(backfillIngestedChannels, 'enqueue')
+        .mockImplementation(() => {})
+      const daemon = stoppableDaemon()
+
+      await handleChannelSnapshot(thread)
+      await whileTheStoreRefuses(table, async () => {
+        await handleGatewayConnected({
+          botDiscordUserId: randomUUID(),
+          fetchActiveThreadDiscordChannelIds: async () => [],
+          observeChannels: () => [observedChannel()],
+          ...quietDiscord,
+        })
+      })
+
+      expect(daemon.exit).not.toHaveBeenCalled()
+      expect(enqueue).toHaveBeenCalledTimes(1)
+
+      daemon.restore()
+      enqueue.mockRestore()
+    }
+  )
 
   it('still sweeps and marks nothing archived when the active threads are unknown', async () => {
     await configuredGuild()
@@ -674,7 +794,11 @@ describe('handleGatewayConnected', () => {
       .spyOn(backfillIngestedChannels, 'enqueue')
       .mockImplementation(() => {})
 
-    await handleGatewayConnected({ channels: [], ...quietDiscord })
+    await handleGatewayConnected({
+      fetchActiveThreadDiscordChannelIds: activeThreadsUnknown,
+      observeChannels: () => [],
+      ...quietDiscord,
+    })
 
     expect(enqueue).toHaveBeenCalledWith(quietDiscord)
     expect(await channelArchivingsOf(thread.discordChannelId)).toHaveLength(0)
@@ -1008,15 +1132,13 @@ describe('registerGatewayListeners', () => {
 
     const [connection] = startup
 
-    if (!connection?.success) {
-      throw new Error('expected the connection to be recorded')
-    }
+    if (!connection) throw new Error('expected the connection to be recorded')
 
     expect(
       await db()
         .selectFrom('gatewayConnections')
         .selectAll()
-        .where('id', '=', connection.data.gatewayConnectionId)
+        .where('id', '=', connection.gatewayConnectionId)
         .execute()
     ).toHaveLength(1)
     expect(enqueue).toHaveBeenCalledTimes(1)
@@ -1064,13 +1186,13 @@ describe('registerGatewayListeners', () => {
 
     const [drop] = await fire(handlers, Events.ShardReconnecting, 0)
 
-    if (!drop?.success) throw new Error('expected the drop to be recorded')
+    if (!drop) throw new Error('expected the drop to be recorded')
 
     expect(
       await db()
         .selectFrom('gatewayDisconnections')
         .selectAll()
-        .where('id', '=', drop.data.gatewayDisconnectionId)
+        .where('id', '=', drop.gatewayDisconnectionId)
         .execute()
     ).toHaveLength(1)
   })
@@ -1091,16 +1213,143 @@ describe('registerGatewayListeners', () => {
       0
     )
 
-    if (!drop?.success) throw new Error('expected the drop to be recorded')
+    if (!drop) throw new Error('expected the drop to be recorded')
 
     expect(
       await db()
         .selectFrom('gatewayDisconnections')
         .selectAll()
-        .where('id', '=', drop.data.gatewayDisconnectionId)
+        .where('id', '=', drop.gatewayDisconnectionId)
         .execute()
     ).toHaveLength(1)
   })
+
+  it('records the connection before it waits for Discord, so a live message never lands ahead of it', async () => {
+    await configuredGuild()
+    const activeThreads = deferred()
+    const handlers = new Map<string, GatewayHandler<RecordedConnection>[]>()
+    const client = fakeGatewayClient({
+      fetchActiveThreads: async () => {
+        await activeThreads.promise
+
+        return { threads: new Collection() }
+      },
+      handlers,
+    })
+    const enqueue = vi
+      .spyOn(backfillIngestedChannels, 'enqueue')
+      .mockImplementation(() => {})
+
+    registerGatewayListeners(client, quietDiscord)
+
+    const reconnecting = fire(handlers, Events.ShardReady, 0)
+    const live = await handleIncomingMessage(observedMessage(observedChannel()))
+
+    activeThreads.resolve()
+
+    const [connection] = await reconnecting
+
+    if (!connection || !live?.success) {
+      throw new Error('expected the connection and the message to be recorded')
+    }
+
+    expect(connection.gatewayConnectionId < live.data.messageId).toBe(true)
+
+    enqueue.mockRestore()
+  })
+
+  it.each([
+    { event: Events.ShardReady, table: 'gateway_connections' },
+    { event: Events.ShardResume, table: 'gateway_connections' },
+    { event: Events.ShardReconnecting, table: 'gateway_disconnections' },
+    { event: Events.ShardDisconnect, table: 'gateway_disconnections' },
+  ])(
+    'stops the daemon on $event before a message arriving with it is stored, when the store refuses to record it',
+    async ({ event, table }) => {
+      await configuredGuild()
+      const handlers = new Map<string, GatewayHandler<unknown>[]>()
+      const client = fakeGatewayClient({
+        botDiscordUserId: randomUUID(),
+        fetchActiveThreads: async () => ({ threads: new Collection() }),
+        handlers,
+      })
+      const live = deliveredMessage({})
+      const storedWhenItStopped: boolean[] = []
+      const daemon = stoppableDaemon(() =>
+        storedWhenItStopped.push(isSafelyStored(live.id))
+      )
+
+      registerGatewayListeners(client, quietDiscord)
+
+      await whileTheStoreRefuses(table, async () => {
+        const [recording] = await Promise.allSettled([
+          fire(handlers, event, 0),
+          fire(handlers, Events.MessageCreate, live),
+        ])
+
+        expect(recording.status).toBe('rejected')
+      })
+
+      expect(storedWhenItStopped).toEqual([false])
+      expect(isSafelyStored(live.id)).toBe(true)
+
+      daemon.restore()
+    }
+  )
+
+  it.each([
+    { arrival: 'before', order: ['update', 'message'] },
+    { arrival: 'after', order: ['message', 'update'] },
+  ])(
+    'records one revival when the thread update arrives $arrival the live message',
+    async ({ order }) => {
+      await configuredGuild()
+
+      for (const waitsBetweenEvents of [true, false]) {
+        const handlers = new Map<string, GatewayHandler<unknown>[]>()
+        const client = fakeGatewayClient({
+          fetchActiveThreads: async () => ({ threads: new Collection() }),
+          handlers,
+        })
+        const live = deliveredMessage()
+        const thread = {
+          ...live.channel,
+          archived: false,
+          isThread: () => true,
+        }
+        const arrivals: Record<string, () => Promise<unknown>> = {
+          message: () =>
+            fire(handlers, Events.MessageCreate, { ...live, channel: thread }),
+          update: () => fire(handlers, Events.ThreadUpdate, thread, thread),
+        }
+
+        registerGatewayListeners(client, quietDiscord)
+
+        await handleChannelSnapshot(
+          observedChannel({
+            archived: true,
+            discordChannelId: thread.id,
+            isThread: true,
+          })
+        )
+
+        const arriving = []
+
+        for (const event of order) {
+          const arrival = arrivals[event]()
+
+          if (waitsBetweenEvents) await arrival
+          arriving.push(arrival)
+        }
+
+        await Promise.all(arriving)
+
+        expect(await storedMessage(live.id)).toBeDefined()
+        expect(await channelArchivingsOf(thread.id)).toHaveLength(1)
+        expect(await channelUnarchivingsOf(thread.id)).toHaveLength(1)
+      }
+    }
+  )
 
   it('treats a fresh identify like a resume, so the gaps still close', async () => {
     await configuredGuild()
@@ -1898,6 +2147,86 @@ describe('makeChannelHistoryFetcher', () => {
     } as unknown as Client
   }
 
+  const historyUrl = 'https://discord.com/api/v10/channels/1/messages'
+
+  function refusedWith(code: number, message: string, status = 403) {
+    return new DiscordAPIError(
+      { code, message },
+      code,
+      status,
+      'GET',
+      historyUrl,
+      {}
+    )
+  }
+
+  function clientFailingToRead(what: 'channel' | 'messages', error: Error) {
+    const fail = async () => {
+      throw error
+    }
+
+    return {
+      channels: {
+        fetch:
+          what === 'channel'
+            ? fail
+            : async () => ({
+                isTextBased: () => true,
+                messages: { fetch: fail },
+              }),
+      },
+    } as unknown as Client
+  }
+
+  function readHistoryThrough(client: Client) {
+    return makeChannelHistoryFetcher(client)({
+      afterDiscordMessageId: '0',
+      discordChannelId: randomUUID(),
+      limit: 100,
+    }).catch((error: unknown) => error)
+  }
+
+  it.each(
+    [
+      { error: refusedWith(10003, 'Unknown Channel', 404) },
+      { error: refusedWith(50001, 'Missing Access') },
+      { error: refusedWith(50013, 'Missing Permissions') },
+    ].flatMap(({ error }) => [
+      { error, message: error.message, what: 'channel' as const },
+      { error, message: error.message, what: 'messages' as const },
+    ])
+  )(
+    'reads $message on the $what as a refusal of the history',
+    async ({ error, message, what }) => {
+      const thrown = await readHistoryThrough(clientFailingToRead(what, error))
+
+      expect(thrown).toBeInstanceOf(ChannelHistoryRefusedError)
+      expect(thrown).toHaveProperty('message', message)
+    }
+  )
+
+  it.each([
+    {
+      error: new HTTPError(500, 'Internal Server Error', 'GET', historyUrl, {}),
+      what: 'a server error',
+    },
+    {
+      error: refusedWith(40001, 'Unauthorized', 401),
+      what: 'a token Discord does not take',
+    },
+    {
+      error: refusedWith(50024, 'Cannot execute action on this channel type'),
+      what: 'a code that says nothing about access',
+    },
+    { error: new Error('This operation was aborted'), what: 'a timeout' },
+  ])('passes $what on untouched', async ({ error }) => {
+    for (const what of ['channel', 'messages'] as const) {
+      expect(await readHistoryThrough(clientFailingToRead(what, error))).toBe(
+        error
+      )
+    }
+  })
+
   it('keeps every message Discord handed over when it refuses to list one of their reactors', async () => {
     const reactor = randomUUID()
     const listed = fetchedMessage({
@@ -2245,16 +2574,34 @@ describe('startGatewayHeartbeat', () => {
 
 describe('handleGatewayDisconnected', () => {
   it('records that the bot lost its link to Discord', async () => {
-    const result = await handleGatewayDisconnected()
-
-    if (!result.success) throw new Error('expected the drop to be recorded')
+    const { gatewayDisconnectionId } = await handleGatewayDisconnected()
 
     const disconnections = await db()
       .selectFrom('gatewayDisconnections')
       .selectAll()
-      .where('id', '=', result.data.gatewayDisconnectionId)
+      .where('id', '=', gatewayDisconnectionId)
       .execute()
 
     expect(disconnections).toHaveLength(1)
+  })
+
+  it('stops the daemon when the store refuses the drop', async () => {
+    const daemon = stoppableDaemon()
+
+    await whileTheStoreRefuses('gateway_disconnections', async () => {
+      await expect(handleGatewayDisconnected()).rejects.toThrow(daemonStopped)
+    })
+
+    expect(daemon.exit.mock.calls).toEqual([[1]])
+    expect(daemon.report.mock.calls).toEqual([
+      [
+        expect.stringMatching(
+          /^The bot lost its connection to Discord, .*the ingest daemon is stopping/
+        ),
+        expect.objectContaining({ message: 'database or disk is full' }),
+      ],
+    ])
+
+    daemon.restore()
   })
 })

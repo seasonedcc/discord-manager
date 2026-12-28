@@ -1,10 +1,11 @@
 import { type Result, fromSuccess } from 'composable-functions'
 import { type Client, Events } from 'discord.js'
 import { ownerContext } from '~/business/auth.server'
-import type {
-  BackfilledMessage,
-  ChannelLastMessageId,
-  FetchChannelHistory,
+import {
+  type BackfilledMessage,
+  ChannelHistoryRefusedError,
+  type ChannelLastMessageId,
+  type FetchChannelHistory,
 } from '~/business/ingestion.common'
 import {
   reconcileThreadArchivings,
@@ -121,9 +122,9 @@ async function identifyAsBot(bot: SeededMember) {
 }
 
 async function disconnectGateway() {
-  const handlers = new Map<string, () => Promise<Result<unknown>>>()
+  const handlers = new Map<string, () => Promise<unknown>>()
   const scriptedClient = {
-    on: (event: string, handler: () => Promise<Result<unknown>>) => {
+    on: (event: string, handler: () => Promise<unknown>) => {
       handlers.set(event, handler)
     },
   } as unknown as Client
@@ -141,11 +142,7 @@ async function disconnectGateway() {
     )
   }
 
-  const dropped = await withADistinctInstant(loseTheLink())
-
-  if (!dropped.success) {
-    throw new Error('The fake gateway feed could not record the dropped link')
-  }
+  await withADistinctInstant(loseTheLink())
 }
 
 async function observeChannel({
@@ -427,20 +424,31 @@ function draftHistory({
 async function backfillChannel({
   channel,
   history,
+  pageLimit,
+  refusedByDiscord = false,
 }: {
   channel: SeededChannel
   history: BackfilledMessage[]
+  pageLimit?: number
+  refusedByDiscord?: boolean
 }) {
-  let servedPages = 0
-  const fetchChannelHistory: FetchChannelHistory = async () => {
-    servedPages += 1
+  const fetchChannelHistory: FetchChannelHistory = async ({
+    afterDiscordMessageId,
+    limit,
+  }) => {
+    if (refusedByDiscord) throw new ChannelHistoryRefusedError('Missing Access')
 
-    return servedPages === 1 ? history : []
+    return history
+      .filter(
+        ({ discordMessageId }) =>
+          BigInt(discordMessageId) > BigInt(afterDiscordMessageId)
+      )
+      .slice(0, limit)
   }
 
   const run = await withADistinctInstant(
     fromSuccess(runChannelBackfill)(
-      { channelId: channel.id, fetchChannelHistory },
+      { channelId: channel.id, fetchChannelHistory, pageLimit },
       ownerContext()
     )
   )
@@ -456,26 +464,20 @@ async function backfillChannel({
   }
 }
 
-async function reconnectGateway({
-  activeThreadDiscordChannelIds,
-  lastMessageIds,
-  walkingTheHistoryOf = [],
-}: {
-  activeThreadDiscordChannelIds: string[]
+type Sweep = {
   lastMessageIds: ChannelLastMessageId[]
   walkingTheHistoryOf?: {
     channel: SeededChannel
     history: BackfilledMessage[]
+    pageLimit?: number
+    refusedByDiscord?: boolean
   }[]
-}) {
-  await connectGateway()
-  await withADistinctInstant(
-    fromSuccess(reconcileThreadArchivings)(
-      { activeThreadDiscordChannelIds },
-      ownerContext()
-    )
-  )
+}
 
+async function sweepChannels({
+  lastMessageIds,
+  walkingTheHistoryOf = [],
+}: Sweep) {
   const { channelIds: sweptChannelIds } = await withADistinctInstant(
     fromSuccess(runBackfillSweep)(
       { fetchLastMessageIds: async () => lastMessageIds },
@@ -484,10 +486,10 @@ async function reconnectGateway({
   )
   const walked = []
 
-  for (const { channel, history } of walkingTheHistoryOf) {
-    if (!sweptChannelIds.includes(channel.id)) continue
+  for (const walk of walkingTheHistoryOf) {
+    if (!sweptChannelIds.includes(walk.channel.id)) continue
 
-    walked.push(await backfillChannel({ channel, history }))
+    walked.push(await backfillChannel(walk))
   }
 
   return {
@@ -495,6 +497,21 @@ async function reconnectGateway({
     runs: walked,
     sweptChannelIds,
   }
+}
+
+async function reconnectGateway({
+  activeThreadDiscordChannelIds,
+  ...sweep
+}: Sweep & { activeThreadDiscordChannelIds: string[] }) {
+  await connectGateway()
+  await withADistinctInstant(
+    fromSuccess(reconcileThreadArchivings)(
+      { activeThreadDiscordChannelIds },
+      ownerContext()
+    )
+  )
+
+  return await sweepChannels(sweep)
 }
 
 const feed = {
@@ -512,6 +529,7 @@ const feed = {
   postMessage,
   reactToMessage,
   reconnectGateway,
+  sweepChannels,
   undoReaction,
 }
 

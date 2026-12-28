@@ -41,9 +41,21 @@ type IngestionStatus = {
 }
 
 test('ingestion status owns up to the channels no backfill has visited', async () => {
-  const { archiving, backfill, clock, shortDrop } = fixtures()
+  const {
+    archiving,
+    backfill,
+    clock,
+    cutShort,
+    liveAheadOfTheSweep,
+    longHistory,
+    refusedThread,
+    shortDrop,
+  } = fixtures()
   const [finalSweep] = archiving.finalSweep.runs
+  const [lastPart] = cutShort.finished.runs
+  const [catchUp] = liveAheadOfTheSweep.sweep.runs
   const [recovery] = shortDrop.reconnect.runs
+  const [comeback] = refusedThread.archivedAgain.runs
   const session = await openMcpSession()
 
   const { ingestion } = await session.call<IngestionStatus>('ingestion_status')
@@ -69,10 +81,10 @@ test('ingestion status owns up to the channels no backfill has visited', async (
 
   assert.equal(ingestion.backfill.status, 'running')
   assert.deepEqual(ingestion.backfill.channels, {
-    completed: 2,
+    completed: 4,
     failed: 0,
-    reactionsUnread: 1,
-    running: 0,
+    reactionsUnread: 2,
+    running: 1,
     stalled: 0,
   })
   const { channels } = await session.call<ChannelList>('channels_list')
@@ -87,20 +99,29 @@ test('ingestion status owns up to the channels no backfill has visited', async (
   )
   assert.ok(ingestion.backfill.neverRanChannelCount >= 3)
   assert.deepEqual(ingestion.backfill.failedChannelNames, [])
-  assert.deepEqual(ingestion.backfill.reactionsUnreadChannelNames, [
+  assert.deepEqual([...ingestion.backfill.reactionsUnreadChannelNames].sort(), [
     backfill.reactionsUnread.channel.name,
+    cutShort.retroThread.name,
   ])
   assert.equal(
     ingestion.backfill.fetchedMessageCount,
     backfill.fetchedMessageCount +
       finalSweep.fetchedMessageCount +
-      recovery.fetchedMessageCount
+      lastPart.fetchedMessageCount +
+      catchUp.fetchedMessageCount +
+      longHistory.firstRun.fetchedMessageCount +
+      recovery.fetchedMessageCount +
+      comeback.fetchedMessageCount
   )
   assert.equal(
     ingestion.backfill.storedMessageCount,
     backfill.storedMessageCount +
       finalSweep.storedMessageCount +
-      recovery.storedMessageCount
+      lastPart.storedMessageCount +
+      catchUp.storedMessageCount +
+      longHistory.firstRun.storedMessageCount +
+      recovery.storedMessageCount +
+      comeback.storedMessageCount
   )
   assert.ok(ingestion.backfill.lastCheckedAt !== null)
   assert.ok(ingestion.backfill.lastRunStartedAt !== null)

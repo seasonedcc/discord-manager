@@ -45,6 +45,8 @@ type IngestionSkipReason =
   | 'owner_is_not_reacting_with_the_bookmark_emoji'
   | 'reactor_is_not_the_owner'
 
+class ChannelHistoryRefusedError extends Error {}
+
 const bookmarkReactionEmoji = '🔖'
 
 const backfillPageSize = 100
@@ -55,9 +57,10 @@ const backfillPageLimit = 200
 // scheduler retry, so nothing is still working on it.
 const backfillStallThresholdMinutes = 15
 
-const discordHistoryBeginningSnowflake = '0'
-
 const gatewayHeartbeatIntervalMinutes = 1
+
+const pageLimitReachedMessage =
+  'Stopped at the page limit before reaching the newest messages'
 
 // A dropped shard reconnects well inside five minutes, and the daemon writes a
 // heartbeat every minute, so five minutes of silence means nothing is bringing
@@ -95,14 +98,15 @@ function skipped(reason: IngestionSkipReason) {
 }
 
 export {
+  ChannelHistoryRefusedError,
   backfillPageLimit,
   backfillPageSize,
   backfillStallThresholdMinutes,
   bookmarkReactionEmoji,
   deriveGatewayActivity,
-  discordHistoryBeginningSnowflake,
   gatewayHeartbeatIntervalMinutes,
   gatewaySilenceThresholdMinutes,
+  pageLimitReachedMessage,
   skipped,
 }
 export type {
