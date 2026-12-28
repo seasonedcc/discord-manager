@@ -45,11 +45,13 @@ test('ingestion status owns up to the channels no backfill has visited', async (
     archiving,
     backfill,
     clock,
+    cutShort,
     liveAheadOfTheSweep,
     longHistory,
     shortDrop,
   } = fixtures()
   const [finalSweep] = archiving.finalSweep.runs
+  const [lastPart] = cutShort.finished.runs
   const [catchUp] = liveAheadOfTheSweep.sweep.runs
   const [recovery] = shortDrop.reconnect.runs
   const session = await openMcpSession()
@@ -79,7 +81,7 @@ test('ingestion status owns up to the channels no backfill has visited', async (
   assert.deepEqual(ingestion.backfill.channels, {
     completed: 3,
     failed: 0,
-    reactionsUnread: 1,
+    reactionsUnread: 2,
     running: 1,
     stalled: 0,
   })
@@ -95,13 +97,15 @@ test('ingestion status owns up to the channels no backfill has visited', async (
   )
   assert.ok(ingestion.backfill.neverRanChannelCount >= 3)
   assert.deepEqual(ingestion.backfill.failedChannelNames, [])
-  assert.deepEqual(ingestion.backfill.reactionsUnreadChannelNames, [
+  assert.deepEqual([...ingestion.backfill.reactionsUnreadChannelNames].sort(), [
     backfill.reactionsUnread.channel.name,
+    cutShort.retroThread.name,
   ])
   assert.equal(
     ingestion.backfill.fetchedMessageCount,
     backfill.fetchedMessageCount +
       finalSweep.fetchedMessageCount +
+      lastPart.fetchedMessageCount +
       catchUp.fetchedMessageCount +
       longHistory.firstRun.fetchedMessageCount +
       recovery.fetchedMessageCount
@@ -110,6 +114,7 @@ test('ingestion status owns up to the channels no backfill has visited', async (
     ingestion.backfill.storedMessageCount,
     backfill.storedMessageCount +
       finalSweep.storedMessageCount +
+      lastPart.storedMessageCount +
       catchUp.storedMessageCount +
       longHistory.firstRun.storedMessageCount +
       recovery.storedMessageCount

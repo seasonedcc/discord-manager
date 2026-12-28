@@ -115,6 +115,8 @@ describe('readIngestionStatus', () => {
           latestChannelDetailsStep,
           'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=?)',
           'SEARCH backfill_run_progress USING INDEX backfill_run_progress_run_id_created_at_index (backfill_run_id=?)',
+          'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=? AND (created_at,id)>(?,?))',
+          'SEARCH backfill_run_unread_reactions USING INDEX backfill_run_unread_reactions_run_id_created_at_index (backfill_run_id=?)',
         ],
       }
     )

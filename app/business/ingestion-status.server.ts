@@ -99,6 +99,27 @@ function channelBackfillStates(guildId: string) {
     .leftJoin('backfillRuns as newestRuns', (join) =>
       join.on((eb) => eb('newestRuns.id', '=', newestRunOf(eb)))
     )
+    .leftJoin('backfillRuns as previousCompletedRuns', (join) =>
+      join.on((eb) =>
+        eb(
+          'previousCompletedRuns.id',
+          '=',
+          newestRunOf(eb)
+            .where('backfillRuns.id', '!=', eb.ref('newestRuns.id'))
+            .where(({ exists, selectFrom }) =>
+              exists(
+                selectFrom('backfillRunCompletions')
+                  .select('backfillRunCompletions.id')
+                  .whereRef(
+                    'backfillRunCompletions.backfillRunId',
+                    '=',
+                    'backfillRuns.id'
+                  )
+              )
+            )
+        )
+      )
+    )
     .where('guilds.discordGuildId', '=', guildId)
     .where(({ exists, not, selectFrom }) =>
       not(
@@ -186,12 +207,23 @@ function channelBackfillStates(guildId: string) {
               ),
               eb.exists(
                 eb
-                  .selectFrom('backfillRunUnreadReactions')
-                  .select('backfillRunUnreadReactions.id')
-                  .whereRef(
+                  .selectFrom('backfillRuns')
+                  .innerJoin(
+                    'backfillRunUnreadReactions',
                     'backfillRunUnreadReactions.backfillRunId',
-                    '=',
-                    'newestRuns.id'
+                    'backfillRuns.id'
+                  )
+                  .select('backfillRunUnreadReactions.id')
+                  .whereRef('backfillRuns.channelId', '=', 'channels.id')
+                  .where(({ eb, fn, refTuple, tuple, val }) =>
+                    eb(
+                      refTuple('backfillRuns.createdAt', 'backfillRuns.id'),
+                      '>',
+                      tuple(
+                        fn.coalesce('previousCompletedRuns.createdAt', val('')),
+                        fn.coalesce('previousCompletedRuns.id', val(''))
+                      )
+                    )
                   )
               ),
             ])

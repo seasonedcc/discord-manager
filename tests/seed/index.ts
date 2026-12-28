@@ -7,6 +7,7 @@ import { aShortDropHidesAMessage } from './a-short-drop-hides-a-message'
 import { aThreadArchivesWhileTheBotIsAway } from './a-thread-archives-while-the-bot-is-away'
 import { aWorkdayOfConversation } from './a-workday-of-conversation'
 import { anAlertArrivesAsAnEmbed } from './an-alert-arrives-as-an-embed'
+import { anArchivedThreadIsCutShort } from './an-archived-thread-is-cut-short'
 import { readClock } from './clock'
 import { feed } from './feed'
 import { historyArrivesThroughABackfill } from './history-arrives-through-a-backfill'
@@ -87,6 +88,11 @@ async function feedEveryJourney() {
     members,
   })
   const longHistory = await aLongHistoryWaitsForItsNextRun({ clock, members })
+  const cutShort = await anArchivedThreadIsCutShort({
+    channels: { releaseThread },
+    clock,
+    members,
+  })
   const shortDrop = await aShortDropHidesAMessage({
     channels: { releaseThread },
     clock,
@@ -108,9 +114,11 @@ async function feedEveryJourney() {
       releaseThread,
       research: longHistory.research,
       retiredStandup,
+      retroThread: cutShort.retroThread,
       support: shortDrop.support,
     },
     clock,
+    cutShort,
     guild,
     liveAheadOfTheSweep,
     longHistory,
