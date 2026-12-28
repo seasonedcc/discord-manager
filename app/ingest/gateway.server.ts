@@ -293,19 +293,26 @@ async function handleReactionsCleared(clearing: ObservedReactionClearing) {
 }
 
 async function handleGatewayConnected({
-  activeThreadDiscordChannelIds,
-  channels,
+  botDiscordUserId,
+  fetchActiveThreadDiscordChannelIds,
   fetchChannelHistory,
   fetchLastMessageIds,
+  observeChannels,
 }: {
-  activeThreadDiscordChannelIds?: string[]
-  channels: ObservedChannel[]
+  botDiscordUserId?: string
+  fetchActiveThreadDiscordChannelIds: () => Promise<string[] | undefined>
   fetchChannelHistory: FetchChannelHistory
   fetchLastMessageIds: FetchLastMessageIds
+  observeChannels: () => ObservedChannel[]
 }) {
   const connection = await recordGatewayConnection({}, ownerContext())
 
-  for (const channel of channels) {
+  await handleGatewayIdentified(botDiscordUserId)
+
+  const activeThreadDiscordChannelIds =
+    await fetchActiveThreadDiscordChannelIds()
+
+  for (const channel of observeChannels()) {
     await handleChannelSnapshot(channel)
   }
 
@@ -446,14 +453,13 @@ function registerGatewayListeners(
   }
 ) {
   async function reconnect() {
-    await handleGatewayIdentified(client.user?.id)
-
     return await handleGatewayConnected({
-      activeThreadDiscordChannelIds:
-        await fetchActiveThreadDiscordChannelIds(client),
-      channels: observableChannels(client),
+      botDiscordUserId: client.user?.id,
+      fetchActiveThreadDiscordChannelIds: () =>
+        fetchActiveThreadDiscordChannelIds(client),
       fetchChannelHistory,
       fetchLastMessageIds,
+      observeChannels: () => observableChannels(client),
     })
   }
 

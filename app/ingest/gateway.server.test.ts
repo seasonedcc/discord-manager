@@ -592,6 +592,8 @@ describe('handleReactionsCleared', () => {
   })
 })
 
+const activeThreadsUnknown = async () => undefined
+
 describe('handleGatewayConnected', () => {
   it('records the link, snapshots what it can see and asks for a backfill', async () => {
     await configuredGuild()
@@ -604,7 +606,8 @@ describe('handleGatewayConnected', () => {
       .mockImplementation(() => {})
 
     const result = await handleGatewayConnected({
-      channels: [channel, channelOfAnotherServer],
+      fetchActiveThreadDiscordChannelIds: activeThreadsUnknown,
+      observeChannels: () => [channel, channelOfAnotherServer],
       ...quietDiscord,
     })
 
@@ -653,8 +656,8 @@ describe('handleGatewayConnected', () => {
 
     await expect(
       handleGatewayConnected({
-        activeThreadDiscordChannelIds: [],
-        channels: [],
+        fetchActiveThreadDiscordChannelIds: async () => [],
+        observeChannels: () => [],
         ...quietDiscord,
       })
     ).rejects.toThrow('the sweep was asked for')
@@ -674,7 +677,11 @@ describe('handleGatewayConnected', () => {
       .spyOn(backfillIngestedChannels, 'enqueue')
       .mockImplementation(() => {})
 
-    await handleGatewayConnected({ channels: [], ...quietDiscord })
+    await handleGatewayConnected({
+      fetchActiveThreadDiscordChannelIds: activeThreadsUnknown,
+      observeChannels: () => [],
+      ...quietDiscord,
+    })
 
     expect(enqueue).toHaveBeenCalledWith(quietDiscord)
     expect(await channelArchivingsOf(thread.discordChannelId)).toHaveLength(0)
@@ -1100,6 +1107,40 @@ describe('registerGatewayListeners', () => {
         .where('id', '=', drop.data.gatewayDisconnectionId)
         .execute()
     ).toHaveLength(1)
+  })
+
+  it('records the connection before it waits for Discord, so a live message never lands ahead of it', async () => {
+    await configuredGuild()
+    const activeThreads = deferred()
+    const handlers = new Map<string, GatewayHandler<RecordedConnection>[]>()
+    const client = fakeGatewayClient({
+      fetchActiveThreads: async () => {
+        await activeThreads.promise
+
+        return { threads: new Collection() }
+      },
+      handlers,
+    })
+    const enqueue = vi
+      .spyOn(backfillIngestedChannels, 'enqueue')
+      .mockImplementation(() => {})
+
+    registerGatewayListeners(client, quietDiscord)
+
+    const reconnecting = fire(handlers, Events.ShardReady, 0)
+    const live = await handleIncomingMessage(observedMessage(observedChannel()))
+
+    activeThreads.resolve()
+
+    const [connection] = await reconnecting
+
+    if (!connection?.success || !live?.success) {
+      throw new Error('expected the connection and the message to be recorded')
+    }
+
+    expect(connection.data.gatewayConnectionId < live.data.messageId).toBe(true)
+
+    enqueue.mockRestore()
   })
 
   it('treats a fresh identify like a resume, so the gaps still close', async () => {
