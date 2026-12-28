@@ -322,6 +322,7 @@ describe('backfillIngestedChannels', () => {
   })
 
   it('keeps a thread the bot may not read as unavailable, asks once per reconnect, and clears it if it is deleted later', async () => {
+    const readable = await createNamedChannel(0)
     const thread = await createNamedChannel(1)
     const access = new Map<string, Access>([
       [thread.discordChannelId, 'hidden'],
@@ -353,6 +354,10 @@ describe('backfillIngestedChannels', () => {
       channels: { failed: 0 },
       failedChannelNames: [],
       ...backfillStatusCopy.unavailable,
+    })
+    expect(await readingOf(readable)).toEqual({
+      listed: true,
+      unavailable: false,
     })
     expect(await removalsOf(thread)).toHaveLength(0)
 

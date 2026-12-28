@@ -116,7 +116,7 @@ beforeAll(async () => {
 })
 
 describe('readIngestionStatus', () => {
-  it('looks up each channel’s newest backfill run and its progress instead of ranking every run', async () => {
+  it('looks up each channel’s latest archived state, newest backfill run and its progress instead of ranking every run', async () => {
     await expectEveryPlan(
       () => fromSuccess(readIngestionStatus)({}, busyGuild.context),
       {
@@ -124,6 +124,7 @@ describe('readIngestionStatus', () => {
         scanning: ['guilds', 'channels'],
         reaches: [
           latestChannelDetailsStep,
+          ...latestArchivedStateSteps,
           'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=?)',
           'SEARCH backfill_run_progress USING INDEX backfill_run_progress_run_id_created_at_index (backfill_run_id=?)',
           'SEARCH backfill_run_refusals USING INDEX backfill_run_refusals_run_id_created_at_index (backfill_run_id=?)',

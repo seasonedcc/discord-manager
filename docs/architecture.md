@@ -1015,12 +1015,23 @@ plain data, and written in the same transaction as the revision they belong to.
   completed run that reads everything clears it.
 - **A channel Discord does not let the bot read is `unavailable`, not `failed`.** Somebody
   decided what the bot may see, and the owner may not be the one who can change it, so a
-  warning on every reading would only teach the owner to ignore them. The refusal row is
-  checked before the failure row beside it, and the state has its own copy and its own
+  warning on every reading would only teach the owner to ignore them. The tool description
+  asks for one mention, unless the owner expected the bot to read the channel. The refusal
+  row is checked before the failure row beside it, and the state has its own copy and its own
   `unavailableChannelNames`. It ranks below `reactionsUnread` and above `completed`: whatever
   needs the owner speaks first, and a store that is missing a channel never claims every
   channel finished. What is left in `failed` is an error the next connection tries again, so
   that copy promises the retry and names no permission.
+- **When no active channel can be read, the status is `nothingReadable`.** A bot invited
+  without View Channel, or one that lost the role granting it, is refused everywhere, and
+  "nothing to fix" would hide a store that collects nothing. The status needs one
+  `unavailable` channel and no completed newest run on a channel that is not archived.
+  Archived threads do not count, because one that completed before the access was lost says
+  nothing about today. It is an overall status only: each channel still reads `unavailable`.
+  It ranks below `running`, so a verdict waits until every channel has been tried, and above
+  `reactionsUnread`, which can then only come from archived threads. Losing access everywhere
+  shows gradually: the sweep leaves a quiet channel alone, so it reads `completed` until
+  something is posted there, and until the last one is refused the status is `unavailable`.
 - Embeds cross into the business layer **structured** and are rendered once, on the way in,
   by `renderEmbed` in `app/business/messages.common.ts` — author, title with its link,
   description, each field as `name: value`, image, thumbnail, footer, timestamp, empty

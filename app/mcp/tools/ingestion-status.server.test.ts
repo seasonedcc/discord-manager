@@ -62,6 +62,46 @@ describe('ingestion_status', () => {
     )
   })
 
+  it('says so when Discord lets the bot read no active channel', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({
+      guildId: guild.id,
+      name: 'engineering',
+    })
+    const run = await db()
+      .insertInto('backfillRuns')
+      .values({ id: newId(), channelId: channel.id })
+      .returningAll()
+      .executeTakeFirstOrThrow()
+
+    await db()
+      .insertInto('backfillRunFailures')
+      .values({
+        id: newId(),
+        backfillRunId: run.id,
+        errorMessage: 'Missing Access',
+      })
+      .execute()
+    await db()
+      .insertInto('backfillRunRefusals')
+      .values({ id: newId(), backfillRunId: run.id })
+      .execute()
+
+    const { isError, payload } = await callAsOwner(
+      'ingestion_status',
+      {},
+      await ownerContext({ guildId: guild.id })
+    )
+
+    expect(isError).toBe(false)
+    expect(payload.ingestion.backfill).toMatchObject({
+      status: 'nothingReadable',
+      channels: { completed: 0, failed: 0, unavailable: 1 },
+      unavailableChannelNames: ['engineering'],
+      ...backfillStatusCopy.nothingReadable,
+    })
+  })
+
   it('refuses a context that cannot read messages', async () => {
     const guild = await createGuild()
     const context = await ownerContext({ guildId: guild.id })
