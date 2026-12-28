@@ -589,6 +589,19 @@ async function fetchActiveThreadDiscordChannelIds(client: Client) {
   }
 }
 
+type GatewayLink = {
+  lossRecordedAt?: number
+  since: number
+}
+
+function lossStillMarksTheGap({ lossRecordedAt, since }: GatewayLink) {
+  return (
+    lossRecordedAt !== undefined &&
+    since <= lossRecordedAt &&
+    lossRecordedAt <= Date.now()
+  )
+}
+
 function registerGatewayListeners(
   client: Client,
   {
@@ -601,7 +614,24 @@ function registerGatewayListeners(
     isChannelGone: IsChannelGone
   }
 ) {
+  let link: GatewayLink = { since: Date.now() }
+
+  async function disconnect() {
+    const lostLink = link
+
+    if (lossStillMarksTheGap(lostLink)) return
+
+    const lostAt = Date.now()
+    const disconnection = await handleGatewayDisconnected()
+
+    lostLink.lossRecordedAt = lostAt
+
+    return disconnection
+  }
+
   async function reconnect() {
+    link = { since: Date.now() }
+
     return await handleGatewayConnected({
       botDiscordUserId: client.user?.id,
       fetchActiveThreadDiscordChannelIds: () =>
@@ -614,9 +644,9 @@ function registerGatewayListeners(
     })
   }
 
-  client.on(Events.ShardDisconnect, handleGatewayDisconnected)
+  client.on(Events.ShardDisconnect, disconnect)
 
-  client.on(Events.ShardReconnecting, handleGatewayDisconnected)
+  client.on(Events.ShardReconnecting, disconnect)
 
   client.on(Events.ShardReady, reconnect)
 

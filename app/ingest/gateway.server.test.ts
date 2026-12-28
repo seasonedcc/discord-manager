@@ -1,9 +1,11 @@
 import { randomInt, randomUUID } from 'node:crypto'
+import { setImmediate as letTheListenersFinish } from 'node:timers/promises'
 import Database from 'better-sqlite3'
 import { fromSuccess } from 'composable-functions'
 import {
   ChannelType,
   Client,
+  CloseCodes,
   Collection,
   DiscordAPIError,
   Events,
@@ -29,6 +31,7 @@ import { readIngestionStatus } from '~/business/ingestion-status.server'
 import {
   type BackfilledMessage,
   ChannelHistoryRefusedError,
+  type FetchChannelHistory,
   backfillPageSize,
   gatewayHeartbeatIntervalMinutes,
   gatewaySilenceThresholdMinutes,
@@ -68,6 +71,7 @@ import {
 } from './gateway.server'
 
 afterEach(() => {
+  vi.restoreAllMocks()
   vi.unstubAllEnvs()
 })
 
@@ -1295,6 +1299,155 @@ async function serverHolding(
 type RecordedConnection = Awaited<ReturnType<typeof handleGatewayConnected>>
 type RecordedDrop = Awaited<ReturnType<typeof handleGatewayDisconnected>>
 
+async function handHeldClock() {
+  const prepare = vi.spyOn(Database.prototype, 'prepare')
+
+  await sql`select 1`.execute(db())
+
+  const store = prepare.mock.contexts[0] as Database.Database
+
+  prepare.mockRestore()
+
+  const aheadOfEveryStoredRow = 100
+  const sqlite = new Database(':memory:')
+  let instant = Date.now() + aheadOfEveryStoredRow
+  let latest = instant
+  const wallClock = vi.spyOn(Date, 'now').mockImplementation(() => instant)
+
+  store.function(
+    'strftime',
+    { varargs: true },
+    (format: string, time: string, ...modifiers: string[]) =>
+      sqlite
+        .prepare(`select strftime(?, ?${', ?'.repeat(modifiers.length)})`)
+        .pluck()
+        .get(
+          format,
+          time === 'now' ? new Date(Date.now()).toISOString() : time,
+          ...modifiers
+        )
+  )
+
+  return {
+    giveBack: async () => {
+      wallClock.mockRestore()
+      while (Date.now() <= latest) await waitForTheStoreClockToTick()
+    },
+    stepBack: (milliseconds: number) => {
+      instant -= milliseconds
+    },
+    tick: (milliseconds = 1) => {
+      instant += milliseconds
+      latest = Math.max(latest, instant)
+    },
+  }
+}
+
+async function daemonOnAScriptedLink() {
+  await configuredGuild()
+
+  const [channelId, ...unusedMessageIds] = nextSnowflakes(20)
+  const posted: string[] = []
+  const queued: (() => Promise<unknown>)[] = []
+  const startedAt = newId()
+  const link = clientOnAScriptedLink({ channelIds: [channelId] })
+  const transports = {
+    fetchChannelHistory: async ({
+      afterDiscordMessageId,
+      discordChannelId,
+      limit,
+    }: Parameters<FetchChannelHistory>[0]) =>
+      (discordChannelId === channelId ? posted : [])
+        .filter((id) => BigInt(id) > BigInt(afterDiscordMessageId))
+        .slice(0, limit)
+        .map((id) => ({
+          attachments: [],
+          author: { discordUserId: '1', displayName: 'Ada', username: 'ada' },
+          content: `message ${id}`,
+          discordCreatedAt: '2026-07-30T11:00:00.000Z',
+          discordMessageId: id,
+          embeds: [],
+          mentionedDiscordUserIds: [],
+          reactions: [],
+        })),
+    fetchLastMessageIds: async () => [
+      {
+        discordChannelId: channelId,
+        lastDiscordMessageId: posted.at(-1) ?? null,
+      },
+    ],
+    isChannelGone: async () => false,
+  }
+  const post = () => {
+    const messageId = unusedMessageIds.shift()
+
+    if (!messageId) throw new Error('The conversation ran out of message ids')
+
+    posted.push(messageId)
+
+    return messageId
+  }
+
+  vi.spyOn(backfillIngestedChannels, 'enqueue').mockImplementation(() => {})
+  vi.spyOn(backfillChannel, 'enqueue').mockImplementation((backfill) => {
+    queued.push(() => backfillChannel.run(backfill))
+  })
+  registerGatewayListeners(link.client, transports)
+
+  return {
+    catchUp: async () => {
+      await backfillIngestedChannels.run(transports)
+
+      for (const backfill of queued.splice(0)) await backfill()
+    },
+    comeOnline: async () => {
+      await link.comeOnline()
+      await letTheListenersFinish()
+    },
+    disconnections: () =>
+      db()
+        .selectFrom('gatewayDisconnections')
+        .selectAll()
+        .where('id', '>', startedAt)
+        .orderBy('id')
+        .execute(),
+    identify: async () => {
+      link.greet()
+      link.identify()
+      await letTheListenersFinish()
+    },
+    logIn: link.logIn,
+    loseTheLink: async (code = 1006) => {
+      link.closeTheLink(code)
+      await letTheListenersFinish()
+    },
+    missedMessages: async () => {
+      const stored = await db()
+        .selectFrom('messages')
+        .select('discordMessageId')
+        .where('discordMessageId', 'in', posted)
+        .execute()
+
+      return posted.filter(
+        (id) => !stored.some(({ discordMessageId }) => discordMessageId === id)
+      )
+    },
+    postLive: async () => {
+      link.receiveMessage(channelId, post())
+      await letTheListenersFinish()
+    },
+    postUnheard: post,
+    receiveTheServer: async () => {
+      link.receiveTheServer()
+      await letTheListenersFinish()
+    },
+    resume: async () => {
+      link.resume()
+      await letTheListenersFinish()
+    },
+  }
+}
+
 describe('registerGatewayListeners', () => {
   it('records one connection when a fresh start announces the shard and then the client', async () => {
     await configuredGuild()
@@ -1408,6 +1561,240 @@ describe('registerGatewayListeners', () => {
         .where('id', '=', drop.gatewayDisconnectionId)
         .execute()
     ).toHaveLength(1)
+  })
+
+  it('records a drop once, as the moment the link was lost, however many attempts to reconnect fail', async () => {
+    const daemon = await daemonOnAScriptedLink()
+
+    await daemon.comeOnline()
+    await daemon.loseTheLink()
+
+    const lost = await daemon.disconnections()
+
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      await daemon.loseTheLink()
+    }
+
+    expect(lost).toHaveLength(1)
+    expect(await daemon.disconnections()).toEqual(lost)
+  })
+
+  it.each([
+    { ending: 'the daemon shuts down', code: CloseCodes.Normal },
+    {
+      ending: 'Discord turns the bot away for good',
+      code: GatewayCloseCodes.AuthenticationFailed,
+    },
+  ])(
+    'adds nothing when $ending while the link is already lost',
+    async ({ code }) => {
+      const daemon = await daemonOnAScriptedLink()
+
+      await daemon.comeOnline()
+      await daemon.loseTheLink()
+      await daemon.loseTheLink(code)
+      expect(await daemon.disconnections()).toHaveLength(1)
+
+      await daemon.resume()
+      await daemon.loseTheLink(code)
+      expect(await daemon.disconnections()).toHaveLength(2)
+    }
+  )
+
+  it('records the next drop once the bot is back, whether it resumed or identified again', async () => {
+    const daemon = await daemonOnAScriptedLink()
+    const identifyAgain = async () => {
+      await daemon.identify()
+      await daemon.receiveTheServer()
+    }
+
+    await daemon.comeOnline()
+
+    for (const [earlierDrops, comeBack] of [
+      daemon.resume,
+      identifyAgain,
+      daemon.resume,
+    ].entries()) {
+      await daemon.loseTheLink()
+      await daemon.loseTheLink()
+      expect(await daemon.disconnections()).toHaveLength(earlierDrops + 1)
+
+      await comeBack()
+    }
+  })
+
+  it.each([
+    { stepBack: 0, when: 'in the millisecond the last one was lost' },
+    { stepBack: 10, when: 'on a clock that stepped back in between' },
+  ])(
+    'records the next drop when the link came back $when',
+    async ({ stepBack }) => {
+      const clock = await handHeldClock()
+      const daemon = await daemonOnAScriptedLink()
+
+      await daemon.comeOnline()
+      clock.tick()
+      await daemon.loseTheLink()
+      clock.stepBack(stepBack)
+      await daemon.resume()
+      await daemon.loseTheLink()
+
+      expect(await daemon.disconnections()).toHaveLength(2)
+
+      await clock.giveBack()
+    }
+  )
+
+  it('records the next drop when the link comes back before the last one is stored', async () => {
+    const clock = await handHeldClock()
+    const daemon = await daemonOnAScriptedLink()
+
+    await daemon.comeOnline()
+    await Promise.all([daemon.loseTheLink(), daemon.resume()])
+    await daemon.loseTheLink()
+
+    expect(await daemon.disconnections()).toHaveLength(2)
+
+    await clock.giveBack()
+  })
+
+  it('records a drop that comes before the connection it ends is stored', async () => {
+    const daemon = await daemonOnAScriptedLink()
+
+    await daemon.comeOnline()
+    await daemon.loseTheLink()
+    await Promise.all([daemon.resume(), daemon.loseTheLink()])
+
+    expect(await daemon.disconnections()).toHaveLength(2)
+  })
+
+  it('records one drop for a daemon that has not got through yet, and the next one once it has', async () => {
+    const daemon = await daemonOnAScriptedLink()
+
+    await daemon.logIn()
+    await daemon.loseTheLink()
+    await daemon.loseTheLink()
+    expect(await daemon.disconnections()).toHaveLength(1)
+
+    await daemon.identify()
+    await daemon.receiveTheServer()
+    await daemon.loseTheLink()
+    expect(await daemon.disconnections()).toHaveLength(2)
+  })
+
+  it('records a drop of its own after a restart, whatever the last daemon recorded', async () => {
+    const stopped = await daemonOnAScriptedLink()
+
+    await stopped.comeOnline()
+    await stopped.loseTheLink()
+
+    const restarted = await daemonOnAScriptedLink()
+
+    await restarted.logIn()
+    await restarted.loseTheLink()
+    await restarted.loseTheLink()
+
+    expect(await restarted.disconnections()).toHaveLength(1)
+  })
+
+  it('does not take a drop the store refused for a recorded one', async () => {
+    const handlers = new Map<
+      string,
+      GatewayHandler<RecordedDrop | undefined>[]
+    >()
+    const client = fakeGatewayClient({
+      fetchActiveThreads: async () => ({ threads: new Collection() }),
+      handlers,
+    })
+
+    stoppableDaemon()
+    registerGatewayListeners(client, quietDiscord)
+
+    await whileTheStoreRefuses('gateway_disconnections', async () => {
+      await expect(fire(handlers, Events.ShardReconnecting, 0)).rejects.toThrow(
+        daemonStopped
+      )
+    })
+
+    expect(await fire(handlers, Events.ShardReconnecting, 0)).toEqual([
+      expect.objectContaining({ outcome: 'recorded' }),
+    ])
+    expect(await fire(handlers, Events.ShardReconnecting, 0)).toEqual([
+      undefined,
+    ])
+  })
+
+  it.each([
+    { clock: 'right', failedAttempts: 50, stepBack: {}, ticksConnected: 1 },
+    {
+      clock: 'set back before the drop',
+      failedAttempts: 20,
+      stepBack: { beforeTheDrop: 10 },
+      ticksConnected: 1,
+    },
+    {
+      clock: 'set back during the drop',
+      failedAttempts: 5,
+      stepBack: { duringTheDrop: 10 },
+      ticksConnected: 20,
+    },
+  ])(
+    'brings back what the bot missed through $failedAttempts failed attempts, whatever it heard before the shard was ready, on a clock $clock',
+    async ({ failedAttempts, stepBack, ticksConnected }) => {
+      const clock = await handHeldClock()
+      const daemon = await daemonOnAScriptedLink()
+
+      await daemon.comeOnline()
+      clock.tick()
+      await daemon.catchUp()
+      clock.tick(ticksConnected)
+      clock.stepBack(stepBack.beforeTheDrop ?? 0)
+      await daemon.loseTheLink()
+      clock.stepBack(stepBack.duringTheDrop ?? 0)
+      daemon.postUnheard()
+
+      for (let attempt = 0; attempt < failedAttempts; attempt += 1) {
+        clock.tick()
+        await daemon.loseTheLink()
+      }
+
+      await daemon.identify()
+      await daemon.postLive()
+      clock.tick()
+      await daemon.receiveTheServer()
+      await daemon.catchUp()
+
+      expect(await daemon.missedMessages()).toEqual([])
+
+      await clock.giveBack()
+    }
+  )
+
+  it('brings back what the bot missed on both sides of a link that dropped before the shard was ready', async () => {
+    const clock = await handHeldClock()
+    const daemon = await daemonOnAScriptedLink()
+
+    await daemon.comeOnline()
+    clock.tick()
+    await daemon.catchUp()
+    clock.tick()
+    await daemon.loseTheLink()
+    daemon.postUnheard()
+    await daemon.identify()
+    await daemon.postLive()
+    clock.tick()
+    await daemon.loseTheLink()
+    daemon.postUnheard()
+    await daemon.identify()
+    await daemon.postLive()
+    clock.tick()
+    await daemon.receiveTheServer()
+    await daemon.catchUp()
+
+    expect(await daemon.disconnections()).toHaveLength(1)
+    expect(await daemon.missedMessages()).toEqual([])
+
+    await clock.giveBack()
   })
 
   it('records the connection before it waits for Discord, so a live message never lands ahead of it', async () => {
@@ -3420,7 +3807,9 @@ describe('makeLastMessageIdsFetcher', () => {
   })
 })
 
-function clientOnAScriptedLink() {
+function clientOnAScriptedLink({
+  channelIds = [],
+}: { channelIds?: string[] } = {}) {
   let link: { emit: (event: string, payload: object) => unknown } | undefined
   const client = new Client({
     intents: [GatewayIntentBits.Guilds],
@@ -3474,6 +3863,14 @@ function clientOnAScriptedLink() {
   }
   const receiveTheServer = () =>
     dispatch(GatewayDispatchEvents.GuildCreate, {
+      channels: channelIds.map((id) => ({
+        guild_id: configuredGuildId,
+        id,
+        name: `channel-${id}`,
+        permission_overwrites: [],
+        position: 0,
+        type: ChannelType.GuildText,
+      })),
       id: configuredGuildId,
       name: 'The configured server',
       unavailable: false,
@@ -3493,8 +3890,26 @@ function clientOnAScriptedLink() {
     logIn,
     loseTheServer: () =>
       dispatch(GatewayDispatchEvents.GuildDelete, unavailableServer),
+    receiveMessage: (channelId: string, id: string) =>
+      dispatch(GatewayDispatchEvents.MessageCreate, {
+        attachments: [],
+        author: { discriminator: '0', id: '1', username: 'ada' },
+        channel_id: channelId,
+        content: `message ${id}`,
+        embeds: [],
+        guild_id: configuredGuildId,
+        id,
+        mentions: [],
+        type: MessageType.Default,
+      }),
     receiveTheServer,
-    resume: () => happen('resumed'),
+    resume: () => {
+      Object.assign(client.ws.shards.first() ?? {}, {
+        sessionInfo: { sequence: 1 },
+      })
+      happen('resumed')
+      dispatch(GatewayDispatchEvents.Resumed, {})
+    },
   }
 }
 

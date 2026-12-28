@@ -432,13 +432,13 @@ skip-reason enum; no shared framework, no shared enums:
   up and not merely that the process is: a daemon that cannot get back to Discord stops
   beating and goes quiet on the same threshold, exactly as one that was killed does,
   whether it keeps trying or Discord closed its shard for good. A disconnection is never a
-  sign of life. discord.js reports a reconnect for every attempt that fails, up to two a
-  second, and each one is recorded, so counting them would read a long outage as
-  `receiving`. It also makes `lastDisconnectedAt` the newest failed attempt and not the
-  moment the link was lost, which came at most one heartbeat after `lastAliveAt`. The same
-  ready path also appends `gateway_identifications`, which bot user the shard authenticated
-  as — not a telemetry family at all, since there is no request and no outcome, just a fact
-  about the deployment that `mentions_list` and `activity_since` read.
+  sign of life: a daemon started during an outage records one when its first attempt fails,
+  so counting them would read a bot that never got through as `receiving`. Each drop is
+  recorded once, however many attempts to reconnect fail, so `lastDisconnectedAt` is when
+  the link was lost, or when that first attempt failed. A daemon that was killed records
+  none. The same ready path also appends `gateway_identifications`, which bot user the shard
+  authenticated as — not a telemetry family at all, since there is no request and no
+  outcome, just a fact about the deployment that `mentions_list` and `activity_since` read.
 - `message_fetch_requests` / `message_fetch_retrievals` / `message_fetch_failures` (with a
   `kind` of `gone`, `rejected` or `unreachable`) / `message_fetch_skips` (with a `reason`
   of `message_deleted`) — `messages_fetch` reading one message live. The family carries no
@@ -713,6 +713,23 @@ retry and the second only for the close codes it never will, so either one alone
 leave the other's drops unrecorded. `shardError` records nothing — an error that breaks
 the link closes it too and therefore already arrives as one of those two, and an error
 that leaves the link standing is not a drop at all.
+
+discord.js raises `shardReconnecting` again for every attempt that fails, about twice a
+second when connections are refused. Only the first event after a connection is recorded;
+the rest, and a shutdown while the link is already down, add nothing until `shardReady` or
+`shardResume`. A gap may have no other mark than that first row, so the rule errs towards an
+extra row and never towards a missing one:
+
+- **The daemon remembers the drop; the store is not asked.** A clock set back during a drop
+  dates the next connection before the drop it ended. The store would then take the next
+  drop for one already recorded. The memory is cleared by the connection event itself, before
+  the connection is stored, and a daemon that starts again remembers nothing, so its first
+  failed attempt gets a row of its own.
+- **A drop counts as recorded only once its row is stored,** and only while the clock places
+  that row between the connection it ended and now. A clock set back before a drop dates the
+  row before that connection, where it marks nothing. One set back during a drop leaves the
+  row dated after messages that came later. The attempts that follow are then recorded too,
+  until one lands in between.
 
 ### Only channels that hold messages are stored
 

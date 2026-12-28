@@ -70,6 +70,7 @@ test('ingestion status owns up to the channels no backfill has visited', async (
   assert.ok(ingestion.gateway.lastConnectedAt !== null)
   assert.ok(ingestion.gateway.lastDisconnectedAt !== null)
   assert.ok(ingestion.gateway.lastDisconnectedAt >= clock.anchor)
+  assert.ok(ingestion.gateway.lastDisconnectedAt < shortDrop.lostBefore)
   assert.ok(
     ingestion.gateway.lastDisconnectedAt <= ingestion.gateway.lastConnectedAt
   )
