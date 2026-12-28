@@ -8,6 +8,7 @@ import {
   GatewayDispatchEvents,
   MessageType,
   OverwriteType,
+  Partials,
   PermissionFlagsBits,
   Routes,
   Status,
@@ -37,7 +38,11 @@ const botRoleId = '400000000000000002'
 
 type Refusal = { code: number; message: string; status: number }
 
-type Question = 'the channels' | 'the threads' | 'a page of messages'
+type Question =
+  | 'a channel'
+  | 'the channels'
+  | 'the threads'
+  | 'a page of messages'
 
 type DiscordChannel = {
   hiddenAnswer?: Refusal | 'no messages'
@@ -150,6 +155,7 @@ function discordHolding(...channels: DiscordChannel[]) {
     attachments: [],
     author: { discriminator: '0', id: '1', username: 'ada' },
     channel_id: channel.id,
+    channel_type: channel.type,
     content: `message ${messageId}`,
     embeds: [],
     guild_id: guildId,
@@ -162,7 +168,10 @@ function discordHolding(...channels: DiscordChannel[]) {
     new DiscordAPIError({ code, message }, code, status, 'GET', route, {})
 
   async function startTheBot() {
-    const client = new Client({ intents: [] })
+    const client = new Client({
+      intents: [],
+      partials: [Partials.Channel, Partials.Message, Partials.Reaction],
+    })
     const link = { id: 0, status: Status.Ready }
     const asked: string[] = []
     const handling: Promise<unknown>[] = []
@@ -182,7 +191,10 @@ function discordHolding(...channels: DiscordChannel[]) {
         return await answer(
           'the channels',
           channels
-            .filter((channel) => !isThread(channel) && !isHidden(channel))
+            .filter((channel) => !isThread(channel))
+            .filter(
+              (channel) => !isHidden(channel) || channel.isListedWhileHidden
+            )
             .map(fullPayloadOf)
         )
       }
@@ -191,6 +203,7 @@ function discordHolding(...channels: DiscordChannel[]) {
           has_more: false,
           members: [],
           threads: channels
+            .filter(isThread)
             .filter(
               (channel) =>
                 isActiveThread(channel) || channel.isListedWhileHidden
@@ -204,6 +217,9 @@ function discordHolding(...channels: DiscordChannel[]) {
       const channel = channels.find(({ id }) => route.includes(id))
 
       if (!channel) throw refuse(route, unknownChannel)
+      if (route === Routes.channel(channel.id)) {
+        await answer('a channel', undefined)
+      }
       if (isHidden(channel)) {
         const { hiddenAnswer = missingAccess } = channel
 
@@ -912,6 +928,115 @@ describe('registerGatewayListeners', () => {
     })
   })
 
+  it.each([
+    { moment: 'before Discord lists it' },
+    { moment: 'before the connection resumes' },
+  ])(
+    'hears what is said in an active thread whose first sign was a message $moment',
+    async ({ moment }) => {
+      const known = aChannel()
+      const thread = aThreadOf(known, { isMissingFromTheGateway: true })
+      const bot = await discordHolding(known, thread).startTheBot()
+
+      if (moment === 'before Discord lists it') {
+        bot.whileDiscordAnswers('the threads', () => bot.post(thread))
+        await bot.connect()
+      } else {
+        thread.isArchived = true
+        await bot.connect()
+        await bot.post(thread)
+        await bot.resume()
+      }
+
+      await runEveryJob()
+      await bot.post(thread)
+
+      expect(await readMessagesOf(thread)).toEqual({
+        channelNames: [thread.name],
+        messageIds: thread.messageIds,
+      })
+      expect(await categoryOf(thread)).toBe(known.name)
+    }
+  )
+
+  it.each([{ kept: 'a channel' }, { kept: 'an active thread' }])(
+    'marks the gap of $kept hidden while the bot was away, although Discord still lists it',
+    async ({ kept }) => {
+      const known = aChannel({ isListedWhileHidden: kept === 'a channel' })
+      const thread = aThreadOf(known, {
+        isListedWhileHidden: kept === 'an active thread',
+      })
+      const listed = kept === 'a channel' ? known : thread
+      const discord = discordHolding(aChannel(), known, thread)
+
+      await (await discord.startTheBot()).connect()
+
+      const bot = await discord.startTheBot()
+
+      await bot.connect()
+      await runEveryJob()
+
+      known.isHidden = true
+      await bot.connect()
+      bot.asked.length = 0
+      await runEveryJob()
+
+      expect(bot.asked).toEqual([])
+      expect((await readBackfill()).unavailableChannelNames).toContain(
+        listed.name
+      )
+
+      listed.messageIds.push(nextSnowflake())
+      await bot.reveal(known)
+      await bot.syncThreadsOf(known)
+      await bot.post(listed)
+      await runEveryJob()
+
+      expect(await readMessagesOf(listed)).toMatchObject({
+        messageIds: listed.messageIds,
+      })
+    }
+  )
+
+  it('leaves a quiet channel alone when only its category is hidden', async () => {
+    const category = aCategory({ isHidden: true })
+    const open = aChannel({ parentId: category.id })
+    const bot = await discordHolding(category, open).startTheBot()
+
+    await bot.connect()
+    await runEveryJob()
+    await bot.connect()
+    await runEveryJob()
+
+    expect(await outcomesOfRunsOn(open)).toEqual(['completed'])
+  })
+
+  it('stores nothing about an archived thread it has never seen when its channel is edited', async () => {
+    const known = aChannel()
+    const thread = aThreadOf(known, { isArchived: true })
+    const bot = await discordHolding(known, thread).startTheBot()
+
+    await bot.connect()
+    await bot.announce(thread)
+    await runEveryJob()
+    await bot.announce(known)
+    await runEveryJob()
+
+    expect(await storedUnder(thread)).toEqual([])
+    expect(await readBackfill()).toMatchObject({ status: 'completed' })
+  })
+
+  it('keeps a thread that is hidden while Discord is asked whether it still exists', async () => {
+    const known = aChannel()
+    const thread = aThreadOf(known, { hiddenAnswer: unknownChannel })
+    const bot = await discordHolding(known, thread).startTheBot()
+
+    await bot.connect()
+    bot.whileDiscordAnswers('a channel', () => bot.hide(known))
+
+    expect(await bot.transports.isChannelGone(thread.id)).toBe(false)
+  })
+
   it('asks nothing about the threads it already holds, or those of a hidden channel, when it connects', async () => {
     const open = aChannel()
     const secret = aChannel({ isHidden: true })
@@ -1068,6 +1193,54 @@ describe('registerGatewayListeners', () => {
       }
     }
   )
+
+  it('does not archive a thread that is active again by the time its turn comes', async () => {
+    const known = aChannel()
+    const threads = Array.from({ length: 6 }, () => aThreadOf(known))
+    const [first] = threads
+    const last = threads[5]
+    const bot = await discordHolding(known, ...threads).startTheBot()
+
+    await bot.connect()
+
+    for (const thread of threads) thread.isArchived = true
+    bot.tellOfThreadsIn(known)
+    await soonAs(async () => (await isStoredAsArchived(first)) === true)
+
+    expect(await isStoredAsArchived(last)).toBe(false)
+
+    last.isArchived = false
+    bot.tellOf(last)
+    bot.tellOf(threads[4])
+    await bot.settle()
+
+    expect(await isStoredAsArchived(last)).toBe(false)
+    expect(await isStoredAsArchived(threads[4])).toBe(true)
+  })
+
+  it('follows the newer of two thread lists that arrive together', async () => {
+    const known = aChannel()
+    const threads = Array.from({ length: 6 }, () => aThreadOf(known))
+    const [first] = threads
+    const last = threads[5]
+    const bot = await discordHolding(known, ...threads).startTheBot()
+
+    await bot.connect()
+
+    for (const thread of threads) await bot.archive(thread)
+    for (const thread of threads) thread.isArchived = false
+    bot.tellOfThreadsIn(known)
+    await soonAs(async () => (await isStoredAsArchived(first)) === false)
+
+    expect(await isStoredAsArchived(last)).toBe(true)
+
+    last.isArchived = true
+    bot.tellOfThreadsIn(known)
+    await bot.settle()
+
+    expect(await isStoredAsArchived(last)).toBe(true)
+    expect(await isStoredAsArchived(threads[4])).toBe(false)
+  })
 
   it('settles every thread of the server when the thread list names no channel, and none when it is about another server', async () => {
     const archivedMeanwhile = aThreadOf(aChannel())

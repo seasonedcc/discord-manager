@@ -7,6 +7,7 @@ import type {
   Emoji,
   GatewayThreadDeleteDispatchData,
   GatewayThreadListSyncDispatchData,
+  Guild,
   GuildBasedChannel,
   GuildTextBasedChannel,
   Message,
@@ -593,16 +594,20 @@ async function listActiveThreads(client: Client, guildId: string) {
 
 function makeLastMessageIdsFetcher(client: Client): FetchLastMessageIds {
   return async () => {
-    const { guildId } = ownerContext().owner
+    const guild = client.guilds.cache.get(ownerContext().owner.guildId)
 
-    if (!client.guilds.cache.has(guildId)) {
-      throw new Error('The bot is not in the configured server')
-    }
+    if (!guild) throw new Error('The bot is not in the configured server')
 
-    const channels = await listChannels(client, guildId)
-    const threads = await listActiveThreads(client, guildId)
+    const channels = await listChannels(client, guild.id)
+    const threads = await listActiveThreads(client, guild.id)
+    const hidden = guild.channels.cache.filter(isHiddenFromTheBot)
 
-    return [...channels, ...threads]
+    return [
+      ...channels.filter(({ id }) => !hidden.has(id)),
+      ...threads.filter(
+        ({ parent_id: parentId }) => !hidden.has(parentId ?? '')
+      ),
+    ]
       .filter(isOfAKindThatHoldsMessages)
       .map((channel) => ({
         discordChannelId: channel.id,
@@ -633,7 +638,7 @@ function makeChannelGoneChecker(client: Client): IsChannelGone {
         error instanceof DiscordAPIError &&
         error.code === RESTJSONErrorCodes.UnknownChannel
       ) {
-        return true
+        return !gatewayStillLists(client, discordChannelId)
       }
 
       throw error
@@ -674,6 +679,14 @@ function channelsWithoutMessages(client: Client): ObservedChannelReference[] {
     .map(observeChannel)
 }
 
+function rememberThread(client: Client, guild: Guild, thread: ListedChannel) {
+  const channels = client.channels as unknown as {
+    _add: (channel: ListedChannel, guild: Guild) => void
+  }
+
+  channels._add(thread, guild)
+}
+
 async function fetchActiveThreadDiscordChannelIds(client: Client) {
   try {
     const guild = client.guilds.cache.get(ownerContext().owner.guildId)
@@ -681,17 +694,12 @@ async function fetchActiveThreadDiscordChannelIds(client: Client) {
     if (!guild) return undefined
 
     const threads = await listActiveThreads(client, guild.id)
-    const unannounced = threads.filter(({ id, parent_id: parentId }) => {
-      const parent = guild.channels.cache.get(parentId ?? '')
 
-      return (
-        !guild.channels.cache.has(id) && !(parent && isHiddenFromTheBot(parent))
-      )
-    })
-
-    await Promise.allSettled(
-      unannounced.map(({ id }) => guild.channels.fetch(id, { force: true }))
-    )
+    for (const thread of threads) {
+      if (!guild.channels.cache.get(thread.id)?.parentId) {
+        rememberThread(client, guild, thread)
+      }
+    }
 
     return threads.map(({ id }) => id)
   } catch {
@@ -734,6 +742,7 @@ function registerGatewayListeners(
     const channel = client.channels.cache.get(discordChannelId)
 
     if (!channel || !canBeObserved(channel)) return
+    if (channel.isThread() && channel.archived) return
 
     await handleChannelSnapshot({
       ...observeChannel(channel),
@@ -905,14 +914,24 @@ function registerGatewayListeners(
           (parentIds?.includes(channel.parentId ?? '') ?? true)
       )
 
-      for (const id of archived.keys()) await handleArchivedState(id, true)
+      for (const [id, remembered] of archived) {
+        const channel = client.channels.cache.get(id)
+        const isBack =
+          channel && channel !== remembered && isActiveThread(channel)
+
+        if (!isBack) await handleArchivedState(id, true)
+      }
 
       await backfillWhatIsMissingFrom([...archived.keys()])
     }
   )
 
   client.on(Events.ThreadListSync, async (threads) => {
-    for (const [id, thread] of threads) {
+    for (const id of threads.keys()) {
+      const thread = client.channels.cache.get(id)
+
+      if (!thread) continue
+
       await handleArchivedState(id, !isActiveThread(thread))
       await snapshotAsRemembered(id)
     }

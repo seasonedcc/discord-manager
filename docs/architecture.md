@@ -782,12 +782,13 @@ shares.
   marks the same gap. A store that refuses these rows stops the daemon, as it does for a
   connection: a live message would otherwise hide the gap for good.
 - **Showing a channel queues only what is missing.** A `channelUpdate` for a visible channel
-  records it, with the channels and threads under it, and queues a backfill for the channel
-  and each of its active threads that needs one. The store decides, not the state discord.js
-  had before, so any edit of a visible channel does the same. A channel needs a backfill when
-  its newest run did not complete, when it has none, or when it is a thread unarchived since
-  that run started. A run in progress counts as not completed, because it may have read
-  Discord before the channel was hidden.
+  records it, with the channels and active threads under it, and queues a backfill for the
+  channel and each of those threads that needs one. The store decides, not the state
+  discord.js had before, so any edit of a visible channel does the same. A channel needs a
+  backfill when its newest run did not complete, when it has none, or when it is a thread
+  unarchived since that run started. A run in progress counts as not completed, because it may
+  have read Discord before the channel was hidden. An archived thread is left to its own
+  `threadUpdate`: one the store does not know would otherwise be stored as active.
 - **The thread list settles which threads archived meanwhile.** discord.js remembers the
   threads of a hidden channel as they were, so a `channelUpdate` records nothing about their
   archived state. The `THREAD_LIST_SYNC` that Discord sends when the bot gains access names
@@ -798,25 +799,34 @@ shares.
 - **Each channel is read just before it is written.** Writing many of them takes a while, and
   a rename, an archiving or a hiding that arrives in between is newer than anything read up
   front. The loops look each channel up again when its turn comes and leave out the ones that
-  are hidden or gone by then. The snapshot of a new connection does the same.
+  are hidden or gone by then. The snapshot of a new connection does the same. A thread the
+  list left out is not archived when discord.js holds a new, active copy of it by then: the
+  first one is written before discord.js forgets the old copy, so only another object proves
+  that the thread is back.
 - **A listing over REST never touches what discord.js remembers.** An answer written before
   Discord hid a channel can arrive after the event that hid it. Taken into the cache it would
   clear the flag, and with it the permission check. `listChannels` and `listActiveThreads`
-  therefore read Discord's plain answer. An active thread the gateway did not announce is
-  asked for by id when the bot connects, because discord.js drops the live messages of a
-  thread it does not hold. A thread of a hidden channel is not asked for.
+  therefore read Discord's plain answer. The exception is an active thread discord.js does not
+  hold when the bot connects: `rememberThread` adds it from the listing's own payload, the way
+  `fetchActiveThreads` does. A thread whose first sign is a message counts as not held,
+  because discord.js then keeps it without a name or a parent and its messages cannot be
+  stored. Threads it does hold are left alone, since what the gateway said about them may be
+  newer, and no channel is touched, so no flag is cleared.
 - **No change of visibility starts a sweep.** A category edited for fifty channels queues at
   most one backfill for each of them and for each of their active threads, and looks up no
   other channel.
-- **A known one is still tried on every connection, and refused.** Discord's REST listing
-  leaves it out, so every sweep queues it. The history fetcher refuses it by the flag, without
-  a request: what Discord answers there is not documented, and an empty page would read as the
-  end of the history. The channel reads `unavailable`.
+- **A known one is still tried on every connection, and refused.** Discord's REST listing of
+  channels leaves it out, but the one of active threads can still contain its threads, with
+  nothing new in them. `makeLastMessageIdsFetcher` drops whatever is hidden from both, so
+  every sweep queues it and the gap is marked even when it was hidden while the bot was
+  away. The history fetcher refuses it by the flag, without a request: what Discord answers
+  there is not documented, and an empty page would read as the end of the history. The
+  channel reads `unavailable`.
 - **A channel the gateway still lists is not gone.** `gatewayStillLists` answers before
-  `makeChannelGoneChecker` asks Discord, for the same reason: a removal cannot be taken back,
-  and Unknown Channel might be what a hidden channel answers. A thread is vouched for only
-  while its channel is hidden: otherwise Discord is asked, because discord.js can remember a
-  thread that was deleted while the bot was away.
+  `makeChannelGoneChecker` asks Discord, and again when Discord answers Unknown Channel, for
+  the same reason: a removal cannot be taken back, and that might be what a hidden channel
+  answers. A thread is vouched for only while its channel is hidden: otherwise Discord is
+  asked, because discord.js can remember a thread that was deleted while the bot was away.
 - **Stores that already hold the placeholder recover without a write.** Versions before this
   one saved it over the real name. Every reader of a channel's name or category skips
   `nameDiscordGivesHiddenChannels`, so the last real one answers again, and a channel stored
@@ -905,6 +915,9 @@ and that run is what clears it.
   the id of its newest thread, not of a message.
 - **A kind of channel discord.js does not know stays out of the listing.** Nothing says
   whether it holds messages.
+- **A channel hidden from the bot, and every thread of one, stays out of the listing.** It has
+  to be tried and refused for the gap to be marked. A hidden category does not take its
+  visible channels with it.
 - **An id the store can never reach costs a run per sweep.** Discord keeps pointing at a
   channel's last message after it is deleted, so when the store never had that message the
   channel reads as behind until somebody posts again.

@@ -1143,13 +1143,10 @@ function fakeGatewayClient<Fired>({
   }
 
   return {
-    channels: { cache: new Collection() },
+    channels: { _add: () => {}, cache: new Collection() },
     guilds: {
       cache: new Collection([
-        [
-          configuredGuildId,
-          { channels: { cache: new Collection(), fetch: async () => null } },
-        ],
+        [configuredGuildId, { channels: { cache: new Collection() } }],
       ]),
     },
     on,

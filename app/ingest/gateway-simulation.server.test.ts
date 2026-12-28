@@ -2,12 +2,14 @@ import { createHash } from 'node:crypto'
 import { setImmediate as letVitestReport } from 'node:timers/promises'
 import {
   ChannelFlagsBitField,
+  ChannelType,
   type Client,
   Collection,
   Events,
   GatewayDispatchEvents,
   MessageFlagsBitField,
   PermissionsBitField,
+  Routes,
   Status,
 } from 'discord.js'
 import { vi } from 'vitest'
@@ -28,6 +30,7 @@ import { afterEach, db, describe, expect, it } from '~/test/prelude'
 import { waitForTheStoreClockToTick } from '~/test/store-clock'
 import {
   makeChannelHistoryFetcher,
+  makeLastMessageIdsFetcher,
   registerGatewayListeners,
 } from './gateway.server'
 
@@ -50,6 +53,7 @@ afterEach(async () => {
 
 type SimulatedChannel = {
   discordChannelId: string
+  handed: object
   hasArchivedUnseen: boolean
   isArchived: boolean
   isExcusedUntilItsNextPost: boolean
@@ -58,6 +62,7 @@ type SimulatedChannel = {
   isRefused: boolean
   isRefusedByAnEmptyAnswer: boolean
   isThread: boolean
+  isUnannounced: boolean
   messages: BackfilledMessage[]
   name: string
 }
@@ -141,6 +146,7 @@ function writeMessages(count: number) {
 function openChannel(name: string, { isThread }: { isThread: boolean }) {
   return {
     discordChannelId: nextSnowflake(),
+    handed: {},
     hasArchivedUnseen: false,
     isArchived: false,
     isExcusedUntilItsNextPost: false,
@@ -149,6 +155,7 @@ function openChannel(name: string, { isThread }: { isThread: boolean }) {
     isRefused: false,
     isRefusedByAnEmptyAnswer: false,
     isThread,
+    isUnannounced: false,
     messages: writeMessages(5),
     name,
   }
@@ -173,7 +180,7 @@ function flagsOf({ isHidden }: SimulatedChannel) {
 function asDiscordHandsIt(channel: SimulatedChannel) {
   const { discordChannelId, hasArchivedUnseen, isThread, name } = channel
 
-  return {
+  return Object.assign(channel.handed, {
     archived: isThread ? channel.isArchived && !hasArchivedUnseen : undefined,
     flags: flagsOf(channel),
     guildId: ownerContext().owner.guildId,
@@ -182,10 +189,28 @@ function asDiscordHandsIt(channel: SimulatedChannel) {
     isTextBased: () => true,
     isThread: () => isThread,
     name,
-    parent: isThread
-      ? { flags: flagsOf(channel), isThread: () => false, name: 'a forum' }
-      : null,
+    parent: isThread ? asDiscordHandsTheForumOf(channel) : null,
     parentId: isThread ? forumOf(channel) : null,
+    ...(channel.isUnannounced && {
+      archived: null,
+      name: undefined,
+      parent: null,
+      parentId: null,
+    }),
+  })
+}
+
+function asDiscordHandsTheForumOf(thread: SimulatedChannel) {
+  return {
+    flags: flagsOf(thread),
+    guildId: ownerContext().owner.guildId,
+    id: forumOf(thread),
+    isDMBased: () => false,
+    isTextBased: () => false,
+    isThread: () => false,
+    name: 'a forum',
+    parent: null,
+    parentId: null,
   }
 }
 
@@ -201,16 +226,20 @@ function asDiscordUpdates(channel: SimulatedChannel) {
     },
   }
 
-  if (!channel.isThread) return { ...handed, guild }
+  return {
+    ...(channel.isThread ? asDiscordHandsTheForumOf(channel) : handed),
+    guild,
+  }
+}
+
+function asDiscordLists(channel: SimulatedChannel) {
+  const { discordChannelId, isThread, messages } = channel
 
   return {
-    ...handed,
-    guild,
-    id: forumOf(channel),
-    isTextBased: () => false,
-    isThread: () => false,
-    parent: null,
-    parentId: null,
+    id: discordChannelId,
+    last_message_id: messages.at(-1)?.discordMessageId ?? null,
+    parent_id: isThread ? forumOf(channel) : null,
+    type: isThread ? ChannelType.PublicThread : ChannelType.GuildText,
   }
 }
 
@@ -313,23 +342,57 @@ function simulateDiscord(events: string[], isConnected: () => boolean) {
     return false
   }
 
+  const memory = {
+    _add: ({ id }: ReturnType<typeof asDiscordLists>) => {
+      channelUnder(id).isUnannounced = false
+    },
+    get cache() {
+      return new Collection<string, unknown>([
+        ...threads.map(
+          (thread) =>
+            [forumOf(thread), asDiscordHandsTheForumOf(thread)] as const
+        ),
+        ...channels
+          .filter(isRemembered)
+          .map(
+            (channel) =>
+              [channel.discordChannelId, asDiscordHandsIt(channel)] as const
+          ),
+      ])
+    },
+  }
+
+  async function list(route: string) {
+    return route === Routes.guildActiveThreads(ownerContext().owner.guildId)
+      ? { threads: threads.filter(isActive).map(asDiscordLists) }
+      : channels
+          .filter(({ isHidden, isThread }) => !isHidden && !isThread)
+          .map(asDiscordLists)
+  }
+
+  const client = {
+    channels: memory,
+    guilds: {
+      cache: {
+        get: () => ({
+          channels: memory,
+          id: ownerContext().owner.guildId,
+        }),
+      },
+    },
+    rest: { get: list },
+  }
+
   const fetchLastMessageIds: FetchLastMessageIds = async () => {
     events.push('  asks for the last message of every channel')
     answer()
 
-    return channels.filter(isListed).map(({ discordChannelId, messages }) => ({
-      discordChannelId,
-      lastDiscordMessageId: messages.at(-1)?.discordMessageId ?? null,
-    }))
+    return await makeLastMessageIdsFetcher(client as unknown as Client)()
   }
 
   return {
     channels,
-    listActiveThreads: async () => ({
-      threads: threads
-        .filter(isListed)
-        .map(({ discordChannelId }) => ({ id: discordChannelId })),
-    }),
+    client,
     fetchChannelHistory,
     fetchLastMessageIds,
     goDownAfter: (answers: number) => {
@@ -354,27 +417,9 @@ function startADaemon(discord: ReturnType<typeof simulateDiscord>) {
   const listeners = new Map<string, GatewayListener>()
   const on = (event: string, listener: GatewayListener) =>
     listeners.set(event, listener)
-  const channels = {
-    get cache() {
-      return new Collection(
-        discord.channels
-          .filter(isRemembered)
-          .map((channel) => [
-            channel.discordChannelId,
-            asDiscordHandsIt(channel),
-          ])
-      )
-    },
-  }
 
   registerGatewayListeners(
-    {
-      channels,
-      guilds: { cache: { get: () => ({ channels }) } },
-      on,
-      rest: { get: discord.listActiveThreads },
-      ws: { on },
-    } as unknown as Client,
+    { ...discord.client, on, ws: { on } } as unknown as Client,
     discord
   )
 
@@ -466,6 +511,7 @@ async function simulate(seed: number) {
   }
 
   async function hearAnUpdateOf(thread: SimulatedChannel) {
+    thread.isUnannounced = false
     await hear(Events.ThreadUpdate, undefined, asDiscordHandsIt(thread))
   }
 
@@ -478,6 +524,7 @@ async function simulate(seed: number) {
       threads: active.map(({ discordChannelId }) => ({ id: discordChannelId })),
     })
     channel.hasArchivedUnseen = false
+    if (isListed(channel)) channel.isUnannounced = false
     await hear(
       Events.ThreadListSync,
       new Collection(
@@ -544,11 +591,26 @@ async function simulate(seed: number) {
     await post(channel, 1)
   }
 
+  async function hideWhileAway(channel: SimulatedChannel) {
+    if (channel.isRefused) return
+
+    await disconnect()
+    await changeAccess(channel, true)
+    await connect()
+    await runEveryJob()
+    await post(channel, 1)
+    await changeAccess(channel)
+    await post(channel, 1)
+  }
+
   async function connect() {
     if (isConnected) return
 
     isConnected = true
-    for (const thread of discord.threads) thread.hasArchivedUnseen = false
+    for (const thread of discord.threads) {
+      thread.hasArchivedUnseen = false
+      thread.isUnannounced = isListed(thread) && chance(0.5)
+    }
     discord.learnPermissions()
 
     if (isUnreliable && isRunning && chance(0.3)) {
@@ -639,6 +701,7 @@ async function simulate(seed: number) {
     { happen: () => archive(oneOf(discord.threads)), weight: 6 },
     { happen: () => changeAccess(oneOf(discord.channels)), weight: 2 },
     { happen: () => hideForAMoment(oneOf(discord.channels)), weight: 2 },
+    { happen: () => hideWhileAway(oneOf(discord.channels)), weight: 2 },
     { happen: connect, weight: 3 },
     { happen: disconnect, weight: 2 },
     { happen: failToReconnect, weight: 3 },
