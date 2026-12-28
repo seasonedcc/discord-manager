@@ -24,7 +24,7 @@ const backfillStatusCopy = {
     summary:
       'A channel backfill stopped on an error, so part of the history is missing.',
     nextAction:
-      'Give the bot Read Message History in the channels listed under failedChannelNames, then restart the ingest daemon with pnpm run ingest.',
+      'Give the bot View Channel and Read Message History in the channels listed under failedChannelNames, then restart the ingest daemon with pnpm run ingest. An archived thread the bot could not read is picked up again once somebody posts in it.',
   },
   never: {
     summary: 'No channel history has been backfilled in this server yet.',

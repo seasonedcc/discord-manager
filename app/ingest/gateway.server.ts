@@ -7,10 +7,18 @@ import type {
   MessageReaction,
   PartialMessage,
 } from 'discord.js'
-import { Events, MessageFlags, MessageType, ReactionType } from 'discord.js'
+import {
+  DiscordAPIError,
+  Events,
+  MessageFlags,
+  MessageType,
+  RESTJSONErrorCodes,
+  ReactionType,
+} from 'discord.js'
 import type { z } from 'zod'
 import { ownerContext } from '~/business/auth.server'
 import {
+  ChannelHistoryRefusedError,
   type FetchChannelHistory,
   type FetchLastMessageIds,
   gatewayHeartbeatIntervalMinutes,
@@ -375,8 +383,28 @@ function startGatewayHeartbeat(gatewayLinkIsUp: () => boolean) {
   return () => clearInterval(timer)
 }
 
-function makeChannelHistoryFetcher(client: Client): FetchChannelHistory {
-  return async ({ afterDiscordMessageId, discordChannelId, limit }) => {
+const historyRefusalCodes: (number | string)[] = [
+  RESTJSONErrorCodes.UnknownChannel,
+  RESTJSONErrorCodes.MissingAccess,
+  RESTJSONErrorCodes.MissingPermissions,
+]
+
+function asChannelHistoryError(error: unknown) {
+  if (!(error instanceof DiscordAPIError)) return error
+  if (!historyRefusalCodes.includes(error.code)) return error
+
+  return new ChannelHistoryRefusedError(error.message)
+}
+
+async function fetchMessagesAfter(
+  client: Client,
+  {
+    afterDiscordMessageId,
+    discordChannelId,
+    limit,
+  }: Parameters<FetchChannelHistory>[0]
+) {
+  try {
     const channel = await client.channels.fetch(discordChannelId)
 
     if (!channel?.isTextBased()) return []
@@ -385,6 +413,16 @@ function makeChannelHistoryFetcher(client: Client): FetchChannelHistory {
       after: afterDiscordMessageId,
       limit,
     })
+
+    return [...messages.values()]
+  } catch (error) {
+    throw asChannelHistoryError(error)
+  }
+}
+
+function makeChannelHistoryFetcher(client: Client): FetchChannelHistory {
+  return async (request) => {
+    const messages = await fetchMessagesAfter(client, request)
 
     return await Promise.all(
       messages.map(async (message) => ({

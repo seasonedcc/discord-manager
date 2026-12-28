@@ -45,6 +45,7 @@ const latestStateTables = [
   'backfill_run_progress',
   'backfill_run_completions',
   'backfill_run_failures',
+  'backfill_run_refusals',
   'backfill_run_unread_reactions',
   'backfill_run_advances',
   'backfill_sweep_completions',
@@ -266,6 +267,8 @@ describe('listBackfillableChannels', () => {
         reaches: [
           ...latestArchivedStateSteps,
           'SEARCH backfill_runs USING COVERING INDEX backfill_runs_channel_id_created_at_id_index (channel_id=? AND created_at>?)',
+          'SEARCH backfill_run_completions USING INDEX backfill_run_completions_run_id_created_at_index (backfill_run_id=?)',
+          'SEARCH backfill_run_refusals USING INDEX backfill_run_refusals_run_id_created_at_index (backfill_run_id=?)',
         ],
       }
     )

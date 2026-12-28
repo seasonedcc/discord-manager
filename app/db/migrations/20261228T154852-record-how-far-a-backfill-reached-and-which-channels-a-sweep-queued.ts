@@ -35,9 +35,25 @@ export async function up(db: Kysely<any>): Promise<void> {
       'channelId',
     ])
     .execute()
+
+  await db.schema
+    .createTable('backfillRunRefusals')
+    .addColumn('id', 'text', (col) => col.primaryKey().notNull())
+    .addColumn('backfillRunId', 'text', (col) =>
+      col.notNull().references('backfillRuns.id')
+    )
+    .addColumn('createdAt', 'text', (col) => col.notNull().defaultTo(nowIso))
+    .execute()
+
+  await db.schema
+    .createIndex('backfillRunRefusalsRunIdCreatedAtIndex')
+    .on('backfillRunRefusals')
+    .columns(['backfillRunId', 'createdAt desc'])
+    .execute()
 }
 
 export async function down(db: Kysely<any>): Promise<void> {
+  await db.schema.dropTable('backfillRunRefusals').execute()
   await db.schema.dropTable('backfillSweepQueuedChannels').execute()
   await db.schema.dropTable('backfillRunAdvances').execute()
 }

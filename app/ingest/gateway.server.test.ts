@@ -5,7 +5,9 @@ import {
   ChannelType,
   Client,
   Collection,
+  DiscordAPIError,
   Events,
+  HTTPError,
   type Message,
   MessageFlags,
   MessageReferenceType,
@@ -17,6 +19,7 @@ import { sql } from 'kysely'
 import { ownerContext } from '~/business/auth.server'
 import {
   type BackfilledMessage,
+  ChannelHistoryRefusedError,
   gatewayHeartbeatIntervalMinutes,
   gatewaySilenceThresholdMinutes,
 } from '~/business/ingestion.common'
@@ -2089,6 +2092,86 @@ describe('makeChannelHistoryFetcher', () => {
       },
     } as unknown as Client
   }
+
+  const historyUrl = 'https://discord.com/api/v10/channels/1/messages'
+
+  function refusedWith(code: number, message: string, status = 403) {
+    return new DiscordAPIError(
+      { code, message },
+      code,
+      status,
+      'GET',
+      historyUrl,
+      {}
+    )
+  }
+
+  function clientFailingToRead(what: 'channel' | 'messages', error: Error) {
+    const fail = async () => {
+      throw error
+    }
+
+    return {
+      channels: {
+        fetch:
+          what === 'channel'
+            ? fail
+            : async () => ({
+                isTextBased: () => true,
+                messages: { fetch: fail },
+              }),
+      },
+    } as unknown as Client
+  }
+
+  function readHistoryThrough(client: Client) {
+    return makeChannelHistoryFetcher(client)({
+      afterDiscordMessageId: '0',
+      discordChannelId: randomUUID(),
+      limit: 100,
+    }).catch((error: unknown) => error)
+  }
+
+  it.each(
+    [
+      { error: refusedWith(10003, 'Unknown Channel', 404) },
+      { error: refusedWith(50001, 'Missing Access') },
+      { error: refusedWith(50013, 'Missing Permissions') },
+    ].flatMap(({ error }) => [
+      { error, message: error.message, what: 'channel' as const },
+      { error, message: error.message, what: 'messages' as const },
+    ])
+  )(
+    'reads $message on the $what as a refusal of the history',
+    async ({ error, message, what }) => {
+      const thrown = await readHistoryThrough(clientFailingToRead(what, error))
+
+      expect(thrown).toBeInstanceOf(ChannelHistoryRefusedError)
+      expect(thrown).toHaveProperty('message', message)
+    }
+  )
+
+  it.each([
+    {
+      error: new HTTPError(500, 'Internal Server Error', 'GET', historyUrl, {}),
+      what: 'a server error',
+    },
+    {
+      error: refusedWith(40001, 'Unauthorized', 401),
+      what: 'a token Discord does not take',
+    },
+    {
+      error: refusedWith(50024, 'Cannot execute action on this channel type'),
+      what: 'a code that says nothing about access',
+    },
+    { error: new Error('This operation was aborted'), what: 'a timeout' },
+  ])('passes $what on untouched', async ({ error }) => {
+    for (const what of ['channel', 'messages'] as const) {
+      expect(await readHistoryThrough(clientFailingToRead(what, error))).toBe(
+        error
+      )
+    }
+  })
 
   it('keeps every message Discord handed over when it refuses to list one of their reactors', async () => {
     const reactor = randomUUID()

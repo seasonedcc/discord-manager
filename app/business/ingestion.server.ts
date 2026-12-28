@@ -9,6 +9,7 @@ import { newId } from '~/framework/db.server'
 import { makeJob } from '~/framework/scheduler.server'
 import {
   type BackfilledMessage,
+  ChannelHistoryRefusedError,
   type ChannelLastMessageId,
   type FetchChannelHistory,
   type FetchLastMessageIds,
@@ -1147,26 +1148,30 @@ function newestMessageIdOf(eb: ExpressionBuilder<DB, 'channels'>) {
     .limit(1)
 }
 
-function completedBackfillRunsOf(eb: ExpressionBuilder<DB, 'channels'>) {
-  return eb
-    .selectFrom('backfillRuns')
-    .whereRef('backfillRuns.channelId', '=', 'channels.id')
-    .where(({ exists, selectFrom }) =>
-      exists(
-        selectFrom('backfillRunCompletions')
-          .select('backfillRunCompletions.id')
-          .whereRef(
-            'backfillRunCompletions.backfillRunId',
-            '=',
-            'backfillRuns.id'
-          )
-      )
-    )
+function runCompleted(eb: ExpressionBuilder<DB, 'backfillRuns'>) {
+  return eb.exists(
+    eb
+      .selectFrom('backfillRunCompletions')
+      .select('backfillRunCompletions.id')
+      .whereRef('backfillRunCompletions.backfillRunId', '=', 'backfillRuns.id')
+  )
+}
+
+function runWasRefused(eb: ExpressionBuilder<DB, 'backfillRuns'>) {
+  return eb.exists(
+    eb
+      .selectFrom('backfillRunRefusals')
+      .select('backfillRunRefusals.id')
+      .whereRef('backfillRunRefusals.backfillRunId', '=', 'backfillRuns.id')
+  )
 }
 
 function newestCompletedBackfillStartOf(eb: ExpressionBuilder<DB, 'channels'>) {
-  return completedBackfillRunsOf(eb)
+  return eb
+    .selectFrom('backfillRuns')
     .select('backfillRuns.createdAt')
+    .whereRef('backfillRuns.channelId', '=', 'channels.id')
+    .where(runCompleted)
     .orderBy('backfillRuns.createdAt', 'desc')
     .orderBy('backfillRuns.id', 'desc')
     .limit(1)
@@ -1571,16 +1576,37 @@ const runChannelBackfill = applySchema(
       }
     }
   } catch (error) {
-    await db()
-      .insertInto('backfillRunFailures')
-      .values({
-        backfillRunId: run.id,
-        errorMessage: error instanceof Error ? error.message : String(error),
-        id: newId(),
-      })
-      .execute()
+    const wasRefused = error instanceof ChannelHistoryRefusedError
 
-    throw error
+    await db()
+      .transaction()
+      .execute(async (trx) => {
+        await trx
+          .insertInto('backfillRunFailures')
+          .values({
+            backfillRunId: run.id,
+            errorMessage:
+              error instanceof Error ? error.message : String(error),
+            id: newId(),
+          })
+          .execute()
+
+        if (!wasRefused) return
+
+        await trx
+          .insertInto('backfillRunRefusals')
+          .values({ backfillRunId: run.id, id: newId() })
+          .execute()
+      })
+
+    if (!wasRefused) throw error
+
+    return {
+      backfillRunId: run.id,
+      fetchedMessageCount,
+      outcome: 'refused' as const,
+      storedMessageCount,
+    }
   }
 
   if (!reachedTheNewestMessage) {
@@ -1639,9 +1665,12 @@ function backfillableChannels(guildId: string) {
         eb(latestArchivedStateOf(eb), 'is not', 1),
         eb.not(
           eb.exists(
-            completedBackfillRunsOf(eb)
+            eb
+              .selectFrom('backfillRuns')
               .select('backfillRuns.id')
+              .whereRef('backfillRuns.channelId', '=', 'channels.id')
               .where('backfillRuns.createdAt', '>', lastArchivedAtOf(eb))
+              .where((run) => run.or([runCompleted(run), runWasRefused(run)]))
           )
         ),
       ])

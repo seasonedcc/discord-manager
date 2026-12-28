@@ -45,6 +45,8 @@ type IngestionSkipReason =
   | 'owner_is_not_reacting_with_the_bookmark_emoji'
   | 'reactor_is_not_the_owner'
 
+class ChannelHistoryRefusedError extends Error {}
+
 const bookmarkReactionEmoji = '🔖'
 
 const backfillPageSize = 100
@@ -96,6 +98,7 @@ function skipped(reason: IngestionSkipReason) {
 }
 
 export {
+  ChannelHistoryRefusedError,
   backfillPageLimit,
   backfillPageSize,
   backfillStallThresholdMinutes,

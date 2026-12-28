@@ -1,10 +1,11 @@
 import { type Result, fromSuccess } from 'composable-functions'
 import { type Client, Events } from 'discord.js'
 import { ownerContext } from '~/business/auth.server'
-import type {
-  BackfilledMessage,
-  ChannelLastMessageId,
-  FetchChannelHistory,
+import {
+  type BackfilledMessage,
+  ChannelHistoryRefusedError,
+  type ChannelLastMessageId,
+  type FetchChannelHistory,
 } from '~/business/ingestion.common'
 import {
   reconcileThreadArchivings,
@@ -424,21 +425,26 @@ async function backfillChannel({
   channel,
   history,
   pageLimit,
+  refusedByDiscord = false,
 }: {
   channel: SeededChannel
   history: BackfilledMessage[]
   pageLimit?: number
+  refusedByDiscord?: boolean
 }) {
   const fetchChannelHistory: FetchChannelHistory = async ({
     afterDiscordMessageId,
     limit,
-  }) =>
-    history
+  }) => {
+    if (refusedByDiscord) throw new ChannelHistoryRefusedError('Missing Access')
+
+    return history
       .filter(
         ({ discordMessageId }) =>
           BigInt(discordMessageId) > BigInt(afterDiscordMessageId)
       )
       .slice(0, limit)
+  }
 
   const run = await withADistinctInstant(
     fromSuccess(runChannelBackfill)(
@@ -464,6 +470,7 @@ type Sweep = {
     channel: SeededChannel
     history: BackfilledMessage[]
     pageLimit?: number
+    refusedByDiscord?: boolean
   }[]
 }
 
@@ -479,10 +486,10 @@ async function sweepChannels({
   )
   const walked = []
 
-  for (const { channel, history, pageLimit } of walkingTheHistoryOf) {
-    if (!sweptChannelIds.includes(channel.id)) continue
+  for (const walk of walkingTheHistoryOf) {
+    if (!sweptChannelIds.includes(walk.channel.id)) continue
 
-    walked.push(await backfillChannel({ channel, history, pageLimit }))
+    walked.push(await backfillChannel(walk))
   }
 
   return {

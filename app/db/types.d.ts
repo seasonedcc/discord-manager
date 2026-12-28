@@ -39,6 +39,12 @@ export interface BackfillRunProgress {
   storedMessageCount: number;
 }
 
+export interface BackfillRunRefusals {
+  backfillRunId: string;
+  createdAt: Generated<string>;
+  id: string;
+}
+
 export interface BackfillRuns {
   channelId: string;
   createdAt: Generated<string>;
@@ -445,6 +451,7 @@ export interface DB {
   backfillRunCompletions: BackfillRunCompletions;
   backfillRunFailures: BackfillRunFailures;
   backfillRunProgress: BackfillRunProgress;
+  backfillRunRefusals: BackfillRunRefusals;
   backfillRuns: BackfillRuns;
   backfillRunUnreadReactions: BackfillRunUnreadReactions;
   backfillSweepCompletions: BackfillSweepCompletions;
