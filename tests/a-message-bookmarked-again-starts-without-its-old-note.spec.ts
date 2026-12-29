@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { openMcpSession } from './mcp-client'
 import { fixtures } from './seed'
+import { waitForTheStoreClockToTick } from './seed/clock'
 import { feed } from './seed/feed'
 import { test } from './spec'
 
@@ -42,11 +43,13 @@ test('a message bookmarked again starts without its old note', async () => {
   assert.equal(await noteOnTheBookmark(), note)
 
   await session.call('bookmarks_resolve', { messageId: message.id })
+  await waitForTheStoreClockToTick()
   await feed.reactToMessage(bookmarkReaction)
 
   assert.equal(await noteOnTheBookmark(), null)
 
   await session.call('bookmarks_set_note', { messageId: message.id, note })
+  await waitForTheStoreClockToTick()
   await feed.undoReaction(bookmarkReaction)
   await feed.reactToMessage(bookmarkReaction)
 

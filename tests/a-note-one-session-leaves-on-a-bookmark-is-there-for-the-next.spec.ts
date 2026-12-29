@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { openMcpSession } from './mcp-client'
 import { fixtures } from './seed'
+import { waitForTheStoreClockToTick } from './seed/clock'
 import { feed } from './seed/feed'
 import { test } from './spec'
 
@@ -30,8 +31,10 @@ test('a note one session leaves on a bookmark is there for the next', async () =
 
   const { reasons } = await filing.call<ReasonList>('bookmark_reasons_list')
   const answerLater = reasons.find(({ name }) => name === 'Answer later')
+  const followUp = reasons.find(({ name }) => name === 'Follow up')
 
   assert.ok(answerLater, 'the shipped Answer later reason is missing')
+  assert.ok(followUp, 'the shipped Follow up reason is missing')
 
   const why =
     'They need your yes or no on moving the launch date. Asked further up in the thread, nobody has answered.'
@@ -47,7 +50,9 @@ test('a note one session leaves on a bookmark is there for the next', async () =
   const triaging = await openMcpSession()
 
   async function noteReadWhileTriaging() {
-    const { bookmarks } = await triaging.call<BookmarkList>('bookmarks_list')
+    const { bookmarks } = await triaging.call<BookmarkList>('bookmarks_list', {
+      includeSnoozed: true,
+    })
     const listed = bookmarks.filter(({ messageId }) => messageId === message.id)
 
     assert.equal(listed.length, 1)
@@ -57,6 +62,8 @@ test('a note one session leaves on a bookmark is there for the next', async () =
   }
 
   assert.equal(await noteReadWhileTriaging(), why)
+
+  await waitForTheStoreClockToTick()
 
   const whatIsLeft = 'They agreed on the date, only your OK is missing.'
   const updated = await triaging.call<NotedBookmark>('bookmarks_set_note', {
@@ -73,6 +80,33 @@ test('a note one session leaves on a bookmark is there for the next', async () =
   })
 
   assert.equal(filedAgain.bookmark.note, whatIsLeft)
+
+  await waitForTheStoreClockToTick()
+
+  const newQuestion = 'The date moved again. They need you to pick a new one.'
+  const notedAgain = await filing.call<NotedBookmark>('bookmarks_add', {
+    messageLink: message.jumpUrl,
+    note: newQuestion,
+    reasonId: answerLater.reasonId,
+  })
+
+  assert.equal(notedAgain.bookmark.note, newQuestion)
+
+  await triaging.call('bookmarks_set_reason', {
+    messageId: message.id,
+    reasonId: followUp.reasonId,
+  })
+
+  assert.equal(await noteReadWhileTriaging(), newQuestion)
+
+  await triaging.call('bookmarks_snooze', {
+    messageId: message.id,
+    until: '2099-01-01T09:00:00Z',
+  })
+
+  assert.equal(await noteReadWhileTriaging(), newQuestion)
+
+  await waitForTheStoreClockToTick()
 
   const removed = await triaging.call<NotedBookmark>('bookmarks_set_note', {
     messageId: message.id,
