@@ -22,6 +22,7 @@ test('health answers yes only while the bot is receiving', async () => {
   const missingStore = path.join(storesFolder, `e2e-missing-${randomUUID()}.db`)
 
   await feed.connectGateway()
+  await feed.sweepChannels({ lastMessageIds: [] })
   buildFreshStore(neverConnectedStore)
   buildStoreOfABotStillRetrying(longOutageStore, {
     minutesSinceItWasOnDiscord: 6,
