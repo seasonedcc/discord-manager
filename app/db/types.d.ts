@@ -92,6 +92,19 @@ export interface BookmarkAdditions {
   source: string;
 }
 
+export interface BookmarkNoteChanges {
+  createdAt: Generated<string>;
+  id: string;
+  messageId: string;
+  note: string;
+}
+
+export interface BookmarkNoteClearings {
+  createdAt: Generated<string>;
+  id: string;
+  messageId: string;
+}
+
 export interface BookmarkReasonAssignments {
   createdAt: Generated<string>;
   id: string;
@@ -459,6 +472,8 @@ export interface DB {
   backfillSweepQueuedChannels: BackfillSweepQueuedChannels;
   backfillSweeps: BackfillSweeps;
   bookmarkAdditions: BookmarkAdditions;
+  bookmarkNoteChanges: BookmarkNoteChanges;
+  bookmarkNoteClearings: BookmarkNoteClearings;
   bookmarkReasonAssignments: BookmarkReasonAssignments;
   bookmarkReasonDetailRevisions: BookmarkReasonDetailRevisions;
   bookmarkReasonRetirements: BookmarkReasonRetirements;

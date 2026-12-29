@@ -588,6 +588,23 @@ async function createBusyBookmarks({
         createdAt: busyGuildInstant(minutes + offset),
       }))
     )
+  const bookmarkNoteChanges = bookmarked
+    .filter((_, index) => index % 2 === 0)
+    .flatMap(({ messageId, minutes }, index) =>
+      [14, ...(index % 3 === 0 ? [31] : [])].map((offset) => ({
+        id: newId(),
+        messageId,
+        note: `What busy bookmark ${index} needs, ${offset} minutes in`,
+        createdAt: busyGuildInstant(minutes + offset),
+      }))
+    )
+  const bookmarkNoteClearings = bookmarked
+    .filter((_, index) => index % 8 === 0)
+    .map(({ messageId, minutes }) => ({
+      id: newId(),
+      messageId,
+      createdAt: busyGuildInstant(minutes + 15),
+    }))
   const bookmarkSnoozes = bookmarked
     .filter((_, index) => index % 5 === 0)
     .map(({ messageId, minutes }, index) => ({
@@ -619,6 +636,14 @@ async function createBusyBookmarks({
       await trx
         .insertInto('bookmarkReasonAssignments')
         .values(bookmarkReasonAssignments)
+        .execute()
+      await trx
+        .insertInto('bookmarkNoteChanges')
+        .values(bookmarkNoteChanges)
+        .execute()
+      await trx
+        .insertInto('bookmarkNoteClearings')
+        .values(bookmarkNoteClearings)
         .execute()
       await trx.insertInto('bookmarkSnoozes').values(bookmarkSnoozes).execute()
     })

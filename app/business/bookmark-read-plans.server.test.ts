@@ -5,6 +5,7 @@ import {
   editBookmarkReason,
   listBookmarkReasons,
   listBookmarks,
+  setBookmarkNote,
 } from '~/business/bookmarks.server'
 import { createBusyBookmarks, createBusyGuild } from '~/test/fixtures'
 import { beforeAll, describe, it } from '~/test/prelude'
@@ -18,6 +19,8 @@ const latestStateTables = [
   'bookmark_additions',
   'bookmark_removals',
   'bookmark_snoozes',
+  'bookmark_note_changes',
+  'bookmark_note_clearings',
   'bookmark_reason_assignments',
   'bookmark_reason_detail_revisions',
   'bookmark_reason_retirements',
@@ -26,6 +29,11 @@ const latestStateTables = [
 const latestBookmarkEventSteps = [
   'SEARCH bookmark_additions USING COVERING INDEX bookmark_additions_message_id_created_at_id_index (message_id=?)',
   'SEARCH bookmark_removals USING COVERING INDEX bookmark_removals_message_id_created_at_id_index (message_id=?)',
+]
+
+const latestNoteEventSteps = [
+  'SEARCH bookmark_note_changes USING INDEX bookmark_note_changes_message_id_created_at_id_index (message_id=?)',
+  'SEARCH bookmark_note_clearings USING COVERING INDEX bookmark_note_clearings_message_id_created_at_id_index (message_id=?)',
 ]
 
 const latestReasonAssignmentStep =
@@ -77,6 +85,7 @@ describe('listBookmarks', () => {
             latestReasonAssignmentStep,
             latestReasonDetailsStep,
             latestSnoozeStep,
+            ...latestNoteEventSteps,
             ...messageLookupSteps,
           ],
         }
@@ -121,9 +130,36 @@ describe('addBookmarkByLink', () => {
       {
         latestStateTables,
         scanning: ['guilds'],
-        reaches: [...latestBookmarkEventSteps, latestReasonDetailsStep],
+        reaches: [
+          ...latestBookmarkEventSteps,
+          ...latestNoteEventSteps,
+          latestReasonDetailsStep,
+        ],
       }
     )
+  })
+})
+
+describe('setBookmarkNote', () => {
+  it('reads one message’s bookmark state through that message’s own events', async () => {
+    const {
+      bookmarks: [bookmark],
+    } = await fromSuccess(listBookmarks)({ limit: 1 }, busyGuild.context)
+
+    for (const note of ['They need your yes or no by Friday.', null]) {
+      await expectEveryPlan(
+        () =>
+          fromSuccess(setBookmarkNote)(
+            { messageId: bookmark.messageId, note },
+            busyGuild.context
+          ),
+        {
+          latestStateTables,
+          scanning: ['guilds'],
+          reaches: [...latestBookmarkEventSteps, ...latestNoteEventSteps],
+        }
+      )
+    }
   })
 })
 

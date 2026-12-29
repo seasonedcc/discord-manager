@@ -35,6 +35,7 @@ describe('bookmarks_add', () => {
       {
         messageLink: `https://discord.com/channels/${guild.discordGuildId}/${channel.discordChannelId}/${message.discordMessageId}`,
         reasonId: inboxBookmarkReasonId,
+        note: 'The invoice is waiting on your OK.',
       },
       await ownerContext({ guildId: guild.id })
     )
@@ -51,6 +52,7 @@ describe('bookmarks_add', () => {
       source: 'mcp',
       reasonId: inboxBookmarkReasonId,
       reasonName: 'Inbox',
+      note: 'The invoice is waiting on your OK.',
     })
     expect(additions).toHaveLength(1)
     expect(additions[0].source).toBe('mcp')
@@ -89,7 +91,11 @@ describe('bookmarks_list', () => {
 
     expect(isError).toBe(false)
     expect(payload.bookmarks).toContainEqual(
-      expect.objectContaining({ messageId: message.id, source: 'reaction' })
+      expect.objectContaining({
+        messageId: message.id,
+        note: null,
+        source: 'reaction',
+      })
     )
   })
 
@@ -191,6 +197,68 @@ describe('bookmarks_snooze', () => {
     const { isError, payload } = await callAsOwner(
       'bookmarks_snooze',
       { messageId: message.id, until: inADay() },
+      { ...context, canManageBookmarks: false }
+    )
+
+    expect(isError).toBe(true)
+    expect(isContextError(payload.errors[0])).toBe(true)
+    expect(payload.errors[0].path).toEqual(['canManageBookmarks'])
+  })
+})
+
+describe('bookmarks_set_note', () => {
+  it('gives a bookmark the note it is given, then takes it off', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const message = await createBookmarkedMessage({ channelId: channel.id })
+    const context = await ownerContext({ guildId: guild.id })
+    const note = 'They need your yes or no on moving the launch date.'
+
+    const written = await callAsOwner(
+      'bookmarks_set_note',
+      { messageId: message.id, note },
+      context
+    )
+    const removed = await callAsOwner(
+      'bookmarks_set_note',
+      { messageId: message.id, note: null },
+      context
+    )
+
+    const changes = await db()
+      .selectFrom('bookmarkNoteChanges')
+      .selectAll()
+      .where('messageId', '=', message.id)
+      .execute()
+    const clearings = await db()
+      .selectFrom('bookmarkNoteClearings')
+      .selectAll()
+      .where('messageId', '=', message.id)
+      .execute()
+
+    expect(written.isError).toBe(false)
+    expect(written.payload.bookmark).toMatchObject({
+      messageId: message.id,
+      note,
+    })
+    expect(removed.isError).toBe(false)
+    expect(removed.payload.bookmark).toMatchObject({
+      messageId: message.id,
+      note: null,
+    })
+    expect(changes.map((change) => change.note)).toEqual([note])
+    expect(clearings).toHaveLength(1)
+  })
+
+  it('refuses a context that cannot manage bookmarks', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const message = await createBookmarkedMessage({ channelId: channel.id })
+    const context = await ownerContext({ guildId: guild.id })
+
+    const { isError, payload } = await callAsOwner(
+      'bookmarks_set_note',
+      { messageId: message.id, note: 'The invoice is waiting on your OK.' },
       { ...context, canManageBookmarks: false }
     )
 

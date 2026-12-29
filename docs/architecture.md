@@ -14,7 +14,7 @@ Discord app, so nothing is shared between deployments.
   local append-only event store, with a REST backfill for history and gap recovery.
 - **Bookmarks without Nitro**: when the owner reacts to any message with 🔖, the bot records
   a bookmark event. Removing the reaction removes the bookmark. Bookmarks can also be added,
-  resolved, and snoozed through MCP tools.
+  noted, resolved, and snoozed through MCP tools.
 - **Reads reply-by-reaction**: every reaction on every message is recorded, and each reader
   carries a per-message summary — emoji, how many people, whether the owner is one of them —
   so a 👍 the owner left on a question is legible as the answer it was.
@@ -79,7 +79,7 @@ app/
     digests.server.ts          catch-up + mention triage derivations
     messages.common.ts         observed embed/attachment/emoji shapes + canonical rendering
     messages.server.ts         one message read live from Discord, with its telemetry
-    bookmarks.server.ts        add/remove/resolve/snooze + list derivation
+    bookmarks.server.ts        add/remove/resolve/snooze/note + list derivation
     sending.server.ts          draft-and-send with its telemetry family
     threads.server.ts          public thread creation with its telemetry family
     roles.server.ts            roles and channel access read live, with their telemetry family
@@ -217,11 +217,13 @@ had one":
 
 The channel's topic, category and position pairs and its archive pair read this way, both
 in `channels_list` and where the daemon compares a channel snapshot with the store. A
-send's status is not a pair, but it reads the same way, with one arm for each of the
-send's three outcome tables (deliveries, failures and skips). Where a reader needs one
-table's latest row besides — a send's latest delivery for its message id — it left-joins
-that row by id the same way the inner join above does, so a missing row stays a missing
-field rather than a missing parent.
+bookmark's note adds a third arm to its pair, `bookmark_removals`, which carries `null` too
+because a removal ends the note (see [Bookmark notes](#bookmark-notes)). A send's status is
+not a pair, but it reads the same way, with one arm for each of the send's three outcome
+tables (deliveries, failures and skips). Where a reader needs one table's latest row
+besides — a send's latest delivery for its message id — it left-joins that row by id the
+same way the inner join above does, so a missing row stays a missing field rather than a
+missing parent.
 
 A reader that needs only the instant of a table's newest row asks for `max(created_at)`:
 events that share that instant agree on it, so the tie-break has nothing to decide, and the
@@ -302,7 +304,8 @@ event, widened from the two-column index on `message_revisions`, `channel_detail
 and of the archive pair, a send's three outcome tables and its retry link
 (`message_send_request_retries`), `bookmark_additions`, `bookmark_removals`,
 `bookmark_snoozes`, `bookmark_reason_assignments` and `bookmark_reason_detail_revisions`,
-and new on `gateway_identifications`, which had none; and a unique key on the parent plus
+new on `gateway_identifications`, which had none, and there from the start on
+`bookmark_note_changes` and `bookmark_note_clearings`; and a unique key on the parent plus
 what tells its rows apart where a parent's rows are one set read whole
 (`message_revision_user_mentions`, `message_revision_embeds`,
 `message_revision_attachments`, `backfill_sweep_queued_channels`):
@@ -367,6 +370,9 @@ what tells its rows apart where a parent's rows are one set read whole
   snapshots its name and description together; latest wins.
   `bookmark_reason_retirements` is one-way — a row means the reason takes nothing new.
   `bookmark_reason_assignments` carries `messageId` + `reasonId`; latest wins.
+- `bookmark_note_changes` / `bookmark_note_clearings` — reversible pair; a change carries the
+  `note`, a clearing carries nothing. The newest of the two and of `bookmark_removals` wins,
+  and no rows at all means nobody ever wrote one.
 
 ### Bookmark reasons
 
@@ -392,6 +398,33 @@ the one reason the product keeps for itself: `bookmarks.common.ts` exports its i
 named constant (pinned by a test against a freshly migrated store), and both editing and
 retiring it are refused, because it has to stay a valid landing place for every capture.
 Assigning Inbox is allowed — sending a bookmark back to be sorted again is legitimate.
+
+### Bookmark notes
+
+A reason says what kind of bookmark this is. A note says why this one message was saved and
+what it needs from the owner, for a session that goes through the bookmarks without having
+read the conversation. It is optional: a 🔖 capture and a bookmark that predates the feature
+read `null`, and nothing is recorded for either.
+
+The note is derived like the reason, from the newest row for the message among three tables:
+`bookmark_note_changes`, `bookmark_note_clearings` and `bookmark_removals`. Only a change
+carries text, so any other winner reads `null`. How bookmarks are recorded decides both
+halves of that:
+
+- **A note hangs off the message, never off a `bookmark_additions` row.** A 🔖 on a message
+  that is already bookmarked appends another addition, and the bookmark then stands on that
+  one. A note tied to the earlier row would disappear because the owner reacted to something
+  their assistant had already saved.
+- **A removal ends the note.** The note was about the matter that got closed, so bookmarking
+  the message again starts without one, whether the bookmark ended in a resolve, an
+  un-reaction or a clear by Discord. No clearing is written beside the removal, which already
+  states the fact, so ingestion knows nothing about notes.
+
+Filing under another reason and snoozing write to tables of their own and leave the note
+alone. Removing a note where there is none appends a clearing that changes nothing. A note
+over 500 characters (`bookmarkNoteLimit`) is refused rather than cut, which keeps
+`bookmarks_list` cheap to read without ever storing half a sentence. Notes are never sent to
+Discord.
 
 ### Telemetry families (integration-telemetry doctrine)
 
@@ -588,7 +621,8 @@ call does.
 optional waitSeconds), `messages_catch_up` (since + optional channel), `mentions_list`,
 `messages_count` (optional channel, contentContains, since/until, day grouping),
 `bookmarks_list` (optional limit, snoozed, reason filter), `bookmarks_add` (by message
-link + reason), `bookmarks_resolve`, `bookmarks_snooze`, `bookmarks_set_reason`,
+link + reason, optional note), `bookmarks_resolve`, `bookmarks_snooze`,
+`bookmarks_set_reason`, `bookmarks_set_note` (text, or null to remove it),
 `bookmark_reasons_list`, `bookmark_reasons_add`, `bookmark_reasons_edit`,
 `bookmark_reasons_retire`, `messages_fetch` (by stored message id), `messages_send`
 (channel, content, optional reply, optional retry of an earlier request),
