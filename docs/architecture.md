@@ -364,21 +364,42 @@ what tells its rows apart where a parent's rows are one set read whole
 - `bookmark_additions` / `bookmark_removals` — reversible pair; newest of the two latest
   wins. Both carry `source` (`reaction` or `mcp`) so a public un-react and a private MCP
   resolve stay distinguishable facts.
-- `bookmark_snoozes` — until timestamp; latest wins; a snoozed bookmark leaves the default
-  list until `until` passes.
+- `bookmark_snoozes` — until timestamp; the newest of these and of `bookmark_removals` wins;
+  a snoozed bookmark leaves the default list until `until` passes.
 - `bookmark_reasons` — identity: which reason exists. `bookmark_reason_detail_revisions`
   snapshots its name and description together; latest wins.
   `bookmark_reason_retirements` is one-way — a row means the reason takes nothing new.
-  `bookmark_reason_assignments` carries `messageId` + `reasonId`; latest wins.
+  `bookmark_reason_assignments` carries `messageId` + `reasonId`; the newest of these and of
+  `bookmark_removals` wins.
 - `bookmark_note_changes` / `bookmark_note_clearings` — reversible pair; a change carries the
   `note`, a clearing carries nothing. The newest of the two and of `bookmark_removals` wins,
   and no rows at all means nobody ever wrote one.
 
+### A removal ends everything on the bookmark
+
+A reason, a note and a snooze belong to the bookmark the owner has now. Each is derived from
+the newest row for the message among its own events and `bookmark_removals`, so when a removal
+is the newest there is nothing: the bookmark reads as Inbox, without a note, and awake. It
+does not matter whether the bookmark ended in a resolve, an un-reaction or a clear by Discord.
+Nothing is written beside the removal, which already states the fact, so ingestion knows
+nothing about reasons, notes or snoozes.
+
+All three hang off the message, never off a `bookmark_additions` row. A 🔖 on a message that
+is already bookmarked appends another addition, and the bookmark then stands on that one.
+Anything tied to the earlier row would disappear because the owner reacted to something their
+assistant had already saved.
+
+All three are only ever written onto a bookmark that stands at that moment.
+`setBookmarkReason`, `setBookmarkNote` and `snoozeBookmark` insert by selecting from the
+standing bookmark, and `addBookmarkByLink` looks for one after its transaction has made its
+first write, so a removal arriving from the daemon cannot slip in between and leave something
+behind for the next bookmark to pick up.
+
 ### Bookmark reasons
 
 Every bookmark is filed under a reason, and the reason is **derived, never stored on the
-bookmark**: the newest `bookmark_reason_assignments` row for the message wins, and a
-bookmark with no assignment rows at all reads as the shipped **Inbox** reason. That
+bookmark**: the newest `bookmark_reason_assignments` row since the last removal wins, and a
+bookmark with none reads as the shipped **Inbox** reason. That
 fallback is the whole design. A 🔖 reaction physically cannot carry intent, so the
 bookmark recorder appends nothing but its `bookmark_additions` row and the capture reads
 as Inbox honestly — no intent is invented for it, and bookmarks that predate the feature
@@ -408,22 +429,7 @@ read `null`, and nothing is recorded for either.
 
 The note is derived like the reason, from the newest row for the message among three tables:
 `bookmark_note_changes`, `bookmark_note_clearings` and `bookmark_removals`. Only a change
-carries text, so any other winner reads `null`. How bookmarks are recorded decides both
-halves of that:
-
-- **A note hangs off the message, never off a `bookmark_additions` row.** A 🔖 on a message
-  that is already bookmarked appends another addition, and the bookmark then stands on that
-  one. A note tied to the earlier row would disappear because the owner reacted to something
-  their assistant had already saved.
-- **A removal ends the note.** The note was about the matter that got closed, so bookmarking
-  the message again starts without one, whether the bookmark ended in a resolve, an
-  un-reaction or a clear by Discord. No clearing is written beside the removal, which already
-  states the fact, so ingestion knows nothing about notes.
-
-A note is only ever written onto a bookmark that stands at that moment. `setBookmarkNote`
-inserts by selecting from the standing bookmark, and `addBookmarkByLink` looks for one after
-its transaction has made its first write, so a removal arriving from the daemon cannot slip
-in between and leave a note behind for the next bookmark to pick up.
+carries text, so any other winner reads `null`.
 
 Filing under another reason and snoozing write to tables of their own and leave the note
 alone. Removing a note where there is none appends a clearing that changes nothing. A note
