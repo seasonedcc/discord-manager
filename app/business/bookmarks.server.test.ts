@@ -649,6 +649,32 @@ describe('snoozeBookmark', () => {
 })
 
 describe('listBookmarks', () => {
+  it('names a channel Discord has hidden the way it was last called', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id, name: 'roadmap' })
+    const message = await createBookmarkedMessage({ channelId: channel.id })
+
+    await db()
+      .insertInto('channelDetailRevisions')
+      .values({
+        channelId: channel.id,
+        createdAt: '2099-01-01T00:00:00.000Z',
+        id: newId(),
+        isThread: 0,
+        name: '___hidden___',
+      })
+      .execute()
+
+    const { bookmarks } = await fromSuccess(listBookmarks)(
+      {},
+      await ownerContext({ guildId: guild.id })
+    )
+
+    expect(bookmarks).toMatchObject([
+      { channelName: 'roadmap', messageId: message.id },
+    ])
+  })
+
   it('reads the newest content, author, channel, and jump link', async () => {
     const guild = await createGuild()
     const channel = await createChannel({ guildId: guild.id, name: 'support' })

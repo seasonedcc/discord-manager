@@ -1,9 +1,13 @@
 import type { Result } from 'composable-functions'
 import type {
+  AnyThreadChannel,
   Channel,
+  ChannelType,
   Client,
   Emoji,
   GatewayThreadDeleteDispatchData,
+  GatewayThreadListSyncDispatchData,
+  Guild,
   GuildBasedChannel,
   GuildTextBasedChannel,
   Message,
@@ -11,6 +15,7 @@ import type {
   PartialMessage,
 } from 'discord.js'
 import {
+  Constants,
   DiscordAPIError,
   Events,
   GatewayDispatchEvents,
@@ -19,6 +24,7 @@ import {
   PermissionFlagsBits,
   RESTJSONErrorCodes,
   ReactionType,
+  Routes,
   Status,
 } from 'discord.js'
 import type { z } from 'zod'
@@ -31,7 +37,9 @@ import {
   gatewayHeartbeatIntervalMinutes,
 } from '~/business/ingestion.common'
 import {
+  backfillChannel,
   backfillIngestedChannels,
+  listChannelsMissingHistory,
   reconcileThreadArchivings,
   recordChannelArchiving,
   recordChannelRemoval,
@@ -42,6 +50,7 @@ import {
   recordGatewayDisconnection,
   recordGatewayHeartbeat,
   recordGatewayIdentification,
+  recordHiddenChannels,
   recordIncomingMessage,
   type recordIncomingMessageSchema,
   recordMessageDeletion,
@@ -238,18 +247,22 @@ async function handleChannelSnapshot(channel: ObservedChannel) {
 
   const snapshot = await recordChannelSnapshot(channel, ownerContext())
 
-  if (channel.archived === undefined) return snapshot
+  if (channel.archived !== undefined) {
+    await handleArchivedState(channel.discordChannelId, channel.archived)
+  }
 
-  const recordArchivedState = channel.archived
+  return snapshot
+}
+
+async function handleArchivedState(
+  discordChannelId: string,
+  isArchived: boolean
+) {
+  const recordArchivedState = isArchived
     ? recordChannelArchiving
     : recordChannelUnarchiving
 
-  await recordArchivedState(
-    { discordChannelId: channel.discordChannelId },
-    ownerContext()
-  )
-
-  return snapshot
+  return await recordArchivedState({ discordChannelId }, ownerContext())
 }
 
 async function handleChannelRemoval(channel: ObservedChannelReference) {
@@ -330,6 +343,36 @@ async function recordedOrStopTheDaemon<Recorded>(
   return result.data
 }
 
+async function handleChannelsHidden(discordChannelIds: string[]) {
+  return await recordedOrStopTheDaemon(
+    'Discord hid a channel from the bot',
+    recordHiddenChannels({ discordChannelIds }, ownerContext())
+  )
+}
+
+async function backfillMissingHistory({
+  discordChannelIds,
+  fetchChannelHistory,
+  isChannelGone,
+}: {
+  discordChannelIds: string[]
+  fetchChannelHistory: FetchChannelHistory
+  isChannelGone: IsChannelGone
+}) {
+  const missingHistory = await listChannelsMissingHistory(
+    { discordChannelIds },
+    ownerContext()
+  )
+
+  if (missingHistory.success) {
+    for (const { id: channelId } of missingHistory.data) {
+      backfillChannel.enqueue({ channelId, fetchChannelHistory, isChannelGone })
+    }
+  }
+
+  return missingHistory
+}
+
 async function handleGatewayConnected({
   botDiscordUserId,
   fetchActiveThreadDiscordChannelIds,
@@ -344,7 +387,7 @@ async function handleGatewayConnected({
   fetchChannelHistory: FetchChannelHistory
   fetchLastMessageIds: FetchLastMessageIds
   isChannelGone: IsChannelGone
-  observeChannels: () => ObservedChannel[]
+  observeChannels: () => Iterable<ObservedChannel>
   observeChannelsWithoutMessages: () => ObservedChannelReference[]
 }) {
   const connection = await recordedOrStopTheDaemon(
@@ -428,6 +471,22 @@ function holdsMessages(channel: Channel): channel is GuildTextBasedChannel {
   return !channel.isDMBased() && channel.isTextBased()
 }
 
+function isOfAKindThatHoldsMessages({ type }: { type: ChannelType }) {
+  return Constants.GuildTextBasedChannelTypes.some((kind) => kind === type)
+}
+
+const channelObfuscatedFlag = 1 << 17
+
+function isHiddenFromTheBot(channel: GuildBasedChannel) {
+  const viewed = channel.isThread() ? channel.parent : channel
+
+  return viewed?.flags.has(channelObfuscatedFlag) ?? false
+}
+
+function canBeObserved(channel: Channel): channel is GuildTextBasedChannel {
+  return holdsMessages(channel) && !isHiddenFromTheBot(channel)
+}
+
 function refuseWithoutPermission(
   client: Client,
   channel: GuildTextBasedChannel
@@ -437,7 +496,9 @@ function refuseWithoutPermission(
     ? [PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.Connect]
     : PermissionFlagsBits.ReadMessageHistory
 
-  if (permissions?.has(required) !== false) return
+  if (!isHiddenFromTheBot(channel) && permissions?.has(required) !== false) {
+    return
+  }
 
   throw new ChannelHistoryRefusedError(
     'The bot lacks a permission that reading the history requires'
@@ -510,27 +571,67 @@ function makeChannelHistoryFetcher(client: Client): FetchChannelHistory {
   }
 }
 
+type ListedChannel = {
+  id: string
+  last_message_id?: string | null
+  parent_id?: string | null
+  type: ChannelType
+}
+
+async function listChannels(client: Client, guildId: string) {
+  return (await client.rest.get(
+    Routes.guildChannels(guildId)
+  )) as ListedChannel[]
+}
+
+async function listActiveThreads(client: Client, guildId: string) {
+  const { threads } = (await client.rest.get(
+    Routes.guildActiveThreads(guildId)
+  )) as { threads: ListedChannel[] }
+
+  return threads
+}
+
 function makeLastMessageIdsFetcher(client: Client): FetchLastMessageIds {
   return async () => {
     const guild = client.guilds.cache.get(ownerContext().owner.guildId)
 
     if (!guild) throw new Error('The bot is not in the configured server')
 
-    const channels = await guild.channels.fetch()
-    const { threads } = await guild.channels.fetchActiveThreads()
+    const hiddenBefore = guild.channels.cache.filter(isHiddenFromTheBot)
+    const channels = await listChannels(client, guild.id)
+    const threads = await listActiveThreads(client, guild.id)
+    const hidden = hiddenBefore.concat(
+      guild.channels.cache.filter(isHiddenFromTheBot)
+    )
 
-    return [...channels.values(), ...threads.values()]
-      .filter((channel) => channel !== null)
-      .filter(holdsMessages)
+    return [
+      ...channels.filter(({ id }) => !hidden.has(id)),
+      ...threads.filter(
+        ({ parent_id: parentId }) => !hidden.has(parentId ?? '')
+      ),
+    ]
+      .filter(isOfAKindThatHoldsMessages)
       .map((channel) => ({
         discordChannelId: channel.id,
-        lastDiscordMessageId: channel.lastMessageId,
+        lastDiscordMessageId: channel.last_message_id ?? null,
       }))
   }
 }
 
+function gatewayStillLists(client: Client, discordChannelId: string) {
+  const channel = client.channels.cache.get(discordChannelId)
+
+  if (!channel || channel.isDMBased()) return false
+  if (channel.isThread()) return isHiddenFromTheBot(channel)
+
+  return channel.guild.channels.cache.has(discordChannelId)
+}
+
 function makeChannelGoneChecker(client: Client): IsChannelGone {
   return async (discordChannelId) => {
+    if (gatewayStillLists(client, discordChannelId)) return false
+
     try {
       await client.channels.fetch(discordChannelId, { force: true })
 
@@ -540,7 +641,7 @@ function makeChannelGoneChecker(client: Client): IsChannelGone {
         error instanceof DiscordAPIError &&
         error.code === RESTJSONErrorCodes.UnknownChannel
       ) {
-        return true
+        return !gatewayStillLists(client, discordChannelId)
       }
 
       throw error
@@ -549,15 +650,15 @@ function makeChannelGoneChecker(client: Client): IsChannelGone {
 }
 
 function observeChannel(channel: GuildBasedChannel): ObservedChannel {
+  const { parent } = channel
+
   return {
     archived:
       'archived' in channel ? (channel.archived ?? undefined) : undefined,
-    category:
-      channel.parent && 'name' in channel.parent
-        ? channel.parent.name
-        : undefined,
+    category: parent?.name,
     discordChannelId: channel.id,
     discordGuildId: channel.guildId,
+    isCategoryHidden: parent !== null && isHiddenFromTheBot(parent),
     isThread: channel.isThread(),
     name: channel.name,
     position: 'position' in channel ? channel.position : undefined,
@@ -565,8 +666,14 @@ function observeChannel(channel: GuildBasedChannel): ObservedChannel {
   }
 }
 
-function observableChannels(client: Client): ObservedChannel[] {
-  return client.channels.cache.filter(holdsMessages).map(observeChannel)
+function isActiveThread(channel: Channel): channel is AnyThreadChannel {
+  return channel.isThread() && !channel.archived
+}
+
+function* observableChannels(client: Client) {
+  for (const channel of client.channels.cache.values()) {
+    if (canBeObserved(channel)) yield observeChannel(channel)
+  }
 }
 
 function channelsWithoutMessages(client: Client): ObservedChannelReference[] {
@@ -575,15 +682,29 @@ function channelsWithoutMessages(client: Client): ObservedChannelReference[] {
     .map(observeChannel)
 }
 
+function rememberThread(client: Client, guild: Guild, thread: ListedChannel) {
+  const channels = client.channels as unknown as {
+    _add: (channel: ListedChannel, guild: Guild) => void
+  }
+
+  channels._add(thread, guild)
+}
+
 async function fetchActiveThreadDiscordChannelIds(client: Client) {
   try {
     const guild = client.guilds.cache.get(ownerContext().owner.guildId)
 
     if (!guild) return undefined
 
-    const { threads } = await guild.channels.fetchActiveThreads()
+    const threads = await listActiveThreads(client, guild.id)
 
-    return [...threads.keys()]
+    for (const thread of threads) {
+      if (!guild.channels.cache.get(thread.id)?.parentId) {
+        rememberThread(client, guild, thread)
+      }
+    }
+
+    return threads.map(({ id }) => id)
   } catch {
     return undefined
   }
@@ -614,6 +735,32 @@ function registerGatewayListeners(
     })
   }
 
+  async function snapshot(channel: Channel) {
+    if (!canBeObserved(channel)) return
+
+    return await handleChannelSnapshot(observeChannel(channel))
+  }
+
+  async function snapshotAsRemembered(discordChannelId: string) {
+    const channel = client.channels.cache.get(discordChannelId)
+
+    if (!channel || !canBeObserved(channel)) return
+    if (channel.isThread() && channel.archived) return
+
+    await handleChannelSnapshot({
+      ...observeChannel(channel),
+      archived: undefined,
+    })
+  }
+
+  async function backfillWhatIsMissingFrom(discordChannelIds: string[]) {
+    await backfillMissingHistory({
+      discordChannelIds,
+      fetchChannelHistory,
+      isChannelGone,
+    })
+  }
+
   client.on(Events.ShardDisconnect, handleGatewayDisconnected)
 
   client.on(Events.ShardReconnecting, handleGatewayDisconnected)
@@ -623,9 +770,9 @@ function registerGatewayListeners(
   client.on(Events.ShardResume, reconnect)
 
   client.on(Events.MessageCreate, async (message) => {
-    if (!message.inGuild() || !message.channel.isTextBased()) return
+    if (!message.inGuild() || !canBeObserved(message.channel)) return
 
-    await handleIncomingMessage({
+    const recorded = await handleIncomingMessage({
       attachments: observeAttachments(message),
       author: {
         discordUserId: message.author.id,
@@ -640,6 +787,10 @@ function registerGatewayListeners(
       mentionedDiscordUserIds: [...message.mentions.users.keys()],
       repliedTo: observeRepliedTo(message),
     })
+
+    if (recorded?.success && recorded.data.revivedItsThread) {
+      await backfillWhatIsMissingFrom([message.channelId])
+    }
   })
 
   client.on(Events.MessageUpdate, async (_oldMessage, newMessage) => {
@@ -707,16 +858,30 @@ function registerGatewayListeners(
     })
   })
 
-  client.on(Events.ChannelCreate, async (channel) => {
-    if (!holdsMessages(channel)) return
+  client.on(Events.ChannelCreate, snapshot)
 
-    await handleChannelSnapshot(observeChannel(channel))
-  })
+  client.on(Events.ChannelUpdate, async (_oldChannel, channel) => {
+    if (channel.isDMBased()) return
 
-  client.on(Events.ChannelUpdate, async (_oldChannel, newChannel) => {
-    if (!holdsMessages(newChannel)) return
+    const channelsUnderIt = channel.guild.channels.cache.filter(
+      ({ parentId }) => parentId === channel.id
+    )
+    const withActiveThreads = [
+      channel.id,
+      ...channelsUnderIt.filter(isActiveThread).keys(),
+    ]
 
-    await handleChannelSnapshot(observeChannel(newChannel))
+    if (isHiddenFromTheBot(channel)) {
+      await handleChannelsHidden(withActiveThreads)
+
+      return
+    }
+
+    await snapshot(channel)
+
+    for (const id of channelsUnderIt.keys()) await snapshotAsRemembered(id)
+
+    await backfillWhatIsMissingFrom(withActiveThreads)
   })
 
   client.on(Events.ChannelDelete, async (channel) => {
@@ -725,12 +890,56 @@ function registerGatewayListeners(
     await handleChannelRemoval(observeChannel(channel))
   })
 
-  client.on(Events.ThreadCreate, async (thread) => {
-    await handleChannelSnapshot(observeChannel(thread))
+  client.on(Events.ThreadCreate, async (thread, isNew) => {
+    await snapshot(thread)
+
+    if (!isNew) await backfillWhatIsMissingFrom([thread.id])
   })
 
   client.on(Events.ThreadUpdate, async (_oldThread, newThread) => {
-    await handleChannelSnapshot(observeChannel(newThread))
+    await snapshot(newThread)
+    await backfillWhatIsMissingFrom([newThread.id])
+  })
+
+  client.ws.on(
+    GatewayDispatchEvents.ThreadListSync,
+    async ({
+      channel_ids: parentIds,
+      guild_id: discordGuildId,
+      threads,
+    }: GatewayThreadListSyncDispatchData) => {
+      const active = new Set(threads.map(({ id }) => id))
+      const archived = client.channels.cache.filter(
+        (channel) =>
+          isActiveThread(channel) &&
+          channel.guildId === discordGuildId &&
+          !active.has(channel.id) &&
+          (parentIds?.includes(channel.parentId ?? '') ?? true)
+      )
+
+      for (const [id, remembered] of archived) {
+        const channel = client.channels.cache.get(id)
+        const isBack =
+          channel && channel !== remembered && isActiveThread(channel)
+
+        if (!isBack) await handleArchivedState(id, true)
+      }
+
+      await backfillWhatIsMissingFrom([...archived.keys()])
+    }
+  )
+
+  client.on(Events.ThreadListSync, async (threads) => {
+    for (const id of threads.keys()) {
+      const thread = client.channels.cache.get(id)
+
+      if (!thread) continue
+
+      await handleArchivedState(id, !isActiveThread(thread))
+      await snapshotAsRemembered(id)
+    }
+
+    await backfillWhatIsMissingFrom([...threads.keys()])
   })
 
   client.ws.on(
@@ -745,8 +954,10 @@ function registerGatewayListeners(
 }
 
 export {
+  backfillMissingHistory,
   handleChannelRemoval,
   handleChannelSnapshot,
+  handleChannelsHidden,
   handleGatewayConnected,
   handleGatewayDisconnected,
   handleGatewayHeartbeat,

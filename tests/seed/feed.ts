@@ -1,5 +1,6 @@
 import { type Result, fromSuccess } from 'composable-functions'
 import {
+  ChannelFlagsBitField,
   type Client,
   Collection,
   Events,
@@ -13,6 +14,7 @@ import {
   type FetchChannelHistory,
 } from '~/business/ingestion.common'
 import {
+  listChannelsMissingHistory,
   listRefusedArchivedThreads,
   reconcileThreadArchivings,
   recordChannelArchiving,
@@ -41,6 +43,8 @@ import {
 import { nextDiscordId } from '../discord-ids'
 import { readTheStoreInstant, waitForTheStoreClockToTick } from './clock'
 
+const channelObfuscatedFlag = 1 << 17
+
 type SeededMember = {
   discordUserId: string
   displayName: string
@@ -58,6 +62,8 @@ type SeededChannel = {
 }
 
 type ScriptedChannel = {
+  flags: ChannelFlagsBitField
+  guild: { channels: { cache: Collection<string, unknown> }; id: string }
   guildId: string
   id: string
   isDMBased: () => boolean
@@ -208,8 +214,12 @@ function scriptChannel({
   holdsMessages: boolean
   name: string
 }): ScriptedChannel {
+  const guildId = ownerContext().owner.guildId
+
   return {
-    guildId: ownerContext().owner.guildId,
+    flags: new ChannelFlagsBitField(),
+    guild: { channels: { cache: new Collection() }, id: guildId },
+    guildId,
     id: discordChannelId,
     isDMBased: () => false,
     isTextBased: () => holdsMessages,
@@ -221,6 +231,27 @@ function scriptChannel({
 
 async function createInDiscord(channel: ScriptedChannel) {
   await listenToTheGateway()(Events.ChannelCreate, channel)
+}
+
+function hiddenFromTheBot(channel: ScriptedChannel): ScriptedChannel {
+  return {
+    ...channel,
+    flags: new ChannelFlagsBitField(channelObfuscatedFlag),
+    name: '___hidden___',
+  }
+}
+
+async function updateInDiscord(before: ScriptedChannel, now: ScriptedChannel) {
+  now.guild.channels.cache.set(now.id, now)
+  await listenToTheGateway()(Events.ChannelUpdate, before, now)
+}
+
+async function hideFromTheBot(channel: ScriptedChannel) {
+  await updateInDiscord(channel, hiddenFromTheBot(channel))
+}
+
+async function showToTheBot(channel: ScriptedChannel) {
+  await updateInDiscord(hiddenFromTheBot(channel), channel)
 }
 
 async function observeChannel({
@@ -533,8 +564,10 @@ function draftHistory({
 const readWithoutReadMessageHistory = makeChannelHistoryFetcher({
   channels: {
     fetch: async () => ({
+      flags: new ChannelFlagsBitField(),
       isDMBased: () => false,
       isTextBased: () => true,
+      isThread: () => false,
       isVoiceBased: () => false,
       messages: { fetch: async () => new Collection() },
       permissionsFor: () => new PermissionsBitField('ViewChannel'),
@@ -590,6 +623,19 @@ async function backfillChannel({
   }
 }
 
+async function backfillWhatIsMissingFrom(
+  walk: Parameters<typeof backfillChannel>[0]
+) {
+  const missingHistory = await fromSuccess(listChannelsMissingHistory)(
+    { discordChannelIds: [walk.channel.discordChannelId] },
+    ownerContext()
+  )
+
+  if (missingHistory.length === 0) return undefined
+
+  return await backfillChannel(walk)
+}
+
 type Sweep = {
   lastMessageIds: ChannelLastMessageId[]
   walkingTheHistoryOf?: {
@@ -643,6 +689,7 @@ async function reconnectGateway({
 const feed = {
   archiveThread,
   backfillChannel,
+  backfillWhatIsMissingFrom,
   clearReactions,
   comeBackOnlineKnowing,
   connectGateway,
@@ -651,6 +698,8 @@ const feed = {
   disconnectGateway,
   draftHistory,
   editMessage,
+  hiddenFromTheBot,
+  hideFromTheBot,
   identifyAsBot,
   lookUpRefusedThreads,
   loseChannel,
@@ -660,6 +709,7 @@ const feed = {
   reactToMessage,
   reconnectGateway,
   scriptChannel,
+  showToTheBot,
   sweepChannels,
   undoReaction,
 }

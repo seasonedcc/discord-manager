@@ -732,6 +732,39 @@ describe('readIngestionStatus', () => {
     expect(JSON.stringify(status)).not.toContain('errorMessage')
   })
 
+  it('names a channel Discord has hidden the way it was last called, and leaves out one it never named', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id, name: 'roadmap' })
+    const neverSeen = await createChannel({
+      guildId: guild.id,
+      name: '___hidden___',
+    })
+
+    await db()
+      .insertInto('channelDetailRevisions')
+      .values({
+        channelId: channel.id,
+        createdAt: '2099-01-01T00:00:00.000Z',
+        id: newId(),
+        isThread: 0,
+        name: '___hidden___',
+      })
+      .execute()
+    await refuseBackfillRun((await startBackfillRun(channel.id)).id)
+    await refuseBackfillRun((await startBackfillRun(neverSeen.id)).id)
+
+    const { ingestion } = await fromSuccess(readIngestionStatus)(
+      {},
+      await ownerContext({ guildId: guild.id })
+    )
+
+    expect(ingestion.backfill).toMatchObject({
+      channels: { unavailable: 1 },
+      neverRanChannelCount: 0,
+      unavailableChannelNames: ['roadmap'],
+    })
+  })
+
   it('names the channels Discord does not let the bot read, apart from the ones that failed', async () => {
     const guild = await createGuild()
     const hidden = await createChannel({
@@ -1233,5 +1266,30 @@ describe('readIngestionStatus', () => {
     expect(ingestion.backfill.lastCheckedAt).toBe('2099-05-02T00:00:00.000Z')
     expect(ingestion.backfill.lastRunStartedAt).toBeNull()
     expect(JSON.stringify(ingestion)).not.toContain(refusal)
+  })
+
+  it('says the bot can read nothing once Discord has answered a check and shown it no channel', async () => {
+    const guild = await createGuild()
+    const answered = await recordBackfillSweep('2099-05-04T00:00:00.000Z')
+
+    await db()
+      .insertInto('backfillSweepCompletions')
+      .values({
+        backfillSweepId: answered.id,
+        checkedChannelCount: 0,
+        id: newId(),
+        queuedChannelCount: 0,
+      })
+      .execute()
+
+    const { ingestion } = await fromSuccess(readIngestionStatus)(
+      {},
+      await ownerContext({ guildId: guild.id })
+    )
+
+    expect(ingestion.backfill).toMatchObject({
+      status: 'nothingReadable',
+      ...backfillStatusCopy.nothingReadable,
+    })
   })
 })

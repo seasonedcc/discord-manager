@@ -400,20 +400,20 @@ skip-reason enum; no shared framework, no shared enums:
 
 - `message_send_requests` / `...reply_targets` / `...retries` / `...deliveries` /
   `...failures` (with a `kind` of `rejected` or `unreachable`) / `...skips` — MCP sends.
-- `backfill_runs` / `backfill_run_progress` / `backfill_run_advances` /
-  `...completions` / `...failures` / `...refusals` / `...unread_reactions` — REST history
-  backfills. An advance names the last message of a page and is written in the transaction
-  that stores the page, so a later run can resume from it. A refusal sits beside the failure
-  of a run that was not allowed to read the history. It tells the sweep and the
-  scheduler that asking again changes nothing, and the reading that the channel is
-  `unavailable` rather than `failed`. Each channel's newest run gives a state, and the
-  reading rolls those states up worst-first into counts, the names of the channels whose
-  newest run failed, the names of those with messages Discord would not list the reactors of,
-  the names of those whose newest run was refused, and how many channels no run has ever
-  visited. A run that stopped at the page limit records a failure that says so, and its
-  channel still reads `running`: the rest of its history is already queued, and the owner has
-  nothing to fix. A channel the sweep leaves alone gets no new run, so its fetched and stored
-  counts and its unread reactions stand until its next real one.
+- `backfill_runs` / `backfill_run_progress` / `backfill_run_advances` / `...completions` /
+  `...failures` / `...refusals` / `...unread_reactions` — REST history backfills. An advance
+  names the last message of a page and is written in the transaction that stores the page, so
+  a later run can resume from it. A refusal sits beside the failure of a run that was not
+  allowed to read the history. It tells the sweep and the scheduler that asking again changes
+  nothing, and the reading that the channel is `unavailable` rather than `failed`. A channel
+  Discord hides gets such a run on the spot, without a request. Each channel's newest run
+  gives a state, and the reading rolls those states up worst-first into counts, the names of
+  the channels whose newest run failed, the names of those with messages Discord would not
+  list the reactors of, the names of those whose newest run was refused, and how many channels
+  no run has ever visited. A run that stopped at the page limit records a failure that says
+  so, and its channel still reads `running`: the rest of its history is already queued, and
+  the owner has nothing to fix. A channel the sweep leaves alone gets no new run, so its
+  fetched and stored counts and its unread reactions stand until its next real one.
 - `backfill_sweeps` / `backfill_sweep_completions` (with `checked_channel_count` and
   `queued_channel_count`) / `backfill_sweep_queued_channels` / `backfill_sweep_failures` —
   asking Discord for the last message in every channel, once per connection, to decide which
@@ -703,17 +703,18 @@ again, discord.js hands over live messages before it raises `shardReady`, so the
 ahead of the new connection. Only the disconnection row marks the gap before them; without it
 they would look like messages from before the gap.
 
-Only these two writes stop the daemon. When the store refuses an identification, a channel
-snapshot or an archiving, the sweep still runs and the next reconnect writes it again.
+The run that marks a channel Discord hides stops the daemon too, for the same reason. No
+other write does. When the store refuses an identification, a channel snapshot or an
+archiving, the sweep still runs and the next reconnect writes it again.
 
-Those same two events are the only ones that record a connection. `clientReady` fires
-alongside `shardReady` on every startup, so listening to both would pair every connection
-row and sweep the whole server twice. A drop is recorded from `shardReconnecting` and
-`shardDisconnect` together: discord.js raises the first for every close it intends to
-retry and the second only for the close codes it never will, so either one alone would
-leave the other's drops unrecorded. `shardError` records nothing — an error that breaks
-the link closes it too and therefore already arrives as one of those two, and an error
-that leaves the link standing is not a drop at all.
+`shardReady` and `shardResume` are the only ones that record a connection. `clientReady` fires
+alongside `shardReady` on every startup, so listening to both would pair every connection row
+and sweep the whole server twice. A drop is recorded from `shardReconnecting` and
+`shardDisconnect` together: discord.js raises the first for every close it intends to retry
+and the second only for the close codes it never will, so either one alone would leave the
+other's drops unrecorded. `shardError` records nothing — an error that breaks the link closes
+it too and therefore already arrives as one of those two, and an error that leaves the link
+standing is not a drop at all.
 
 discord.js raises `shardReconnecting` again for every attempt that fails, about twice a
 second when connections are refused. Only the first event after a connection is recorded: the
@@ -747,9 +748,10 @@ every bound errs towards an extra row:
 A category, a forum and a media channel hold no messages of their own: what somebody posts in
 a forum is a thread. Stored as a channel, one of them would sit in `channels_list`, and its
 backfill would complete without asking Discord anything. `holdsMessages` in
-`app/ingest/gateway.server.ts` is the one rule, and the startup snapshot, the channel
-listeners and the listing the sweep reads all follow it. A text channel keeps the name of its
-category either way, because that comes from the channel's own parent.
+`app/ingest/gateway.server.ts` is the rule for the startup snapshot and the channel
+listeners. The listing the sweep reads is Discord's plain answer, so
+`isOfAKindThatHoldsMessages` applies the same rule to it by channel type. A text channel keeps
+the name of its category either way, because that comes from the channel's own parent.
 
 Earlier versions stored the ones created or edited while the bot was connected. Every
 connection records a `channel_removals` row for each stored channel that discord.js holds as a
@@ -757,6 +759,87 @@ kind without messages, once. That cannot take back a channel that becomes readab
 Discord converts only between text and announcement channels, and a channel's type stays
 visible even when the bot may not view the channel. A channel missing from the cache, or of a
 kind discord.js does not know, proves nothing and is left alone.
+
+### A hidden channel keeps what the store knew
+
+Since November 16, 2026 Discord sends a channel the bot may not view over the gateway under
+the name `___hidden___`, with the `CHANNEL_OBFUSCATED` flag (`1 << 17`) set and nothing else
+to rely on but its id, type, position and parent. Discord calls the channel obfuscated.
+`isHiddenFromTheBot` in `app/ingest/gateway.server.ts` reads the flag and never the name. A
+thread carries no flag of its own and follows the channel it hangs from, whose permissions it
+shares.
+
+- **Nothing about a hidden channel is stored.** `canBeObserved` guards the startup snapshot,
+  the channel and thread listeners and the live messages. A known channel keeps its last
+  name, topic and category. One the bot has never seen has no row, so no reader has to leave
+  it out. A hidden category means its name is unknown, not that there is none: its channels
+  keep the category they had.
+- **Hiding a channel marks the gap at once.** The `channelUpdate` that hides a known channel
+  records a refused run for it and for each active thread the gateway lists under it, in one
+  transaction and without asking Discord. The channel reads `unavailable` from that moment,
+  and what is posted meanwhile counts as missed even when access returns before any job has
+  run. A channel whose newest run was already refused gets no second one, because that run
+  marks the same gap. A store that refuses these rows stops the daemon, as it does for a
+  connection: a live message would otherwise hide the gap for good.
+- **Showing a channel queues only what is missing.** A `channelUpdate` for a visible channel
+  records it, with the channels and active threads under it, and queues a backfill for the
+  channel and each of those threads that needs one. The store decides, not the state
+  discord.js had before, so any edit of a visible channel does the same. A channel needs a
+  backfill when its newest run did not complete, when it has none, or when it is a thread
+  unarchived since that run started. A run in progress counts as not completed, because it may
+  have read Discord before the channel was hidden. An archived thread is left out: one the
+  store does not know would otherwise be stored as active. Discord sends no `threadUpdate`
+  for a thread when its channel is renamed, so an archived one keeps the old channel name as
+  its category until it is active again.
+- **The thread list settles which threads archived meanwhile.** discord.js remembers the
+  threads of a hidden channel as they were, so a `channelUpdate` records nothing about their
+  archived state. The `THREAD_LIST_SYNC` that Discord sends when the bot gains access names
+  the active ones. A thread of the same channel that discord.js holds as active and the list
+  leaves out has archived: it is recorded so and gets its final run. The list is read straight
+  from `client.ws`, because discord.js forgets those threads before it raises
+  `threadListSync`.
+- **Each channel is read just before it is written.** Writing many of them takes a while, and
+  a rename, an archiving or a hiding that arrives in between is newer than anything read up
+  front. The loops look each channel up again when its turn comes and leave out the ones that
+  are hidden or gone by then. The snapshot of a new connection does the same. A thread the
+  list left out is not archived when discord.js holds a new, active copy of it by then: the
+  first one is written before discord.js forgets the old copy, so only another object proves
+  that the thread is back.
+- **A listing over REST never touches what discord.js remembers.** An answer written before
+  Discord hid a channel can arrive after the event that hid it. Taken into the cache it would
+  clear the flag, and with it the permission check. `listChannels` and `listActiveThreads`
+  therefore read Discord's plain answer. The exception is an active thread discord.js does not
+  hold when the bot connects: `rememberThread` adds it from the listing's own payload, the way
+  `fetchActiveThreads` does. A thread whose first sign is a message counts as not held,
+  because discord.js then keeps it without a name or a parent and its messages cannot be
+  stored. Threads it does hold are left alone, since what the gateway said about them may be
+  newer, and no channel is touched, so no flag is cleared.
+- **No change of visibility starts a sweep.** A category edited for fifty channels queues at
+  most one backfill for each of them and for each of their active threads, and looks up no
+  other channel.
+- **A known one is still tried on every connection, and refused.** Discord's REST listing of
+  channels leaves it out, but the one of active threads can still contain its threads, with
+  nothing new in them. `makeLastMessageIdsFetcher` drops whatever is hidden from both, so
+  every sweep queues it and the gap is marked even when it was hidden while the bot was
+  away. The history fetcher refuses it by the flag, without a request: what Discord answers
+  there is not documented, and an empty page would read as the end of the history. The
+  channel reads `unavailable`.
+- **A channel the gateway still lists is not gone.** `gatewayStillLists` answers before
+  `makeChannelGoneChecker` asks Discord, and again when Discord answers Unknown Channel, for
+  the same reason: a removal cannot be taken back, and that might be what a hidden channel
+  answers. A thread is vouched for only while its channel is hidden: otherwise Discord is
+  asked, because discord.js can remember a thread that was deleted while the bot was away.
+- **Stores that already hold the placeholder recover without a write.** Versions before this
+  one saved it over the real name. Every reader of a channel's name or category skips
+  `nameDiscordGivesHiddenChannels`, so the last real one answers again, and a channel stored
+  only under the placeholder drops out until it is revealed. The price is that a channel
+  somebody really names `___hidden___` is not listed.
+- **What this cannot see.** The bot learns that access changed from the `channelUpdate` alone.
+  Discord documents that event for access gained. For access lost it was observed once, on a
+  real installation, and is not documented. Should it ever not come, the channel reads as it
+  did until the next connection, and what was posted meanwhile stays missing if a live message
+  arrives first. After a restart discord.js no longer holds the threads of a hidden channel,
+  so one of those is still removed if Discord answers Unknown Channel for it.
 
 ### Where a backfill resumes
 
@@ -770,17 +853,22 @@ known to be stored**, derived at query time by `backfillCursorOf` in three steps
    and left it alone. A channel with no completed run was never settled, whatever the sweeps
    said.
 2. **Interrupted.** The first moment since then the bot may have missed something: the
-   earliest connection or disconnection at or after settling, or settling itself when the
-   link was already down.
+   earliest connection or disconnection at or after settling, the start of the earliest
+   refused run since then, the earliest unarchiving since then, or settling itself when the
+   link was already down. A refusal and an unarchiving stand for what was posted while the bot
+   could not see the channel, because a live message can arrive before that history does once
+   access returns. An archived thread that had its final run is not tried again, so only its
+   revival can mark the gap, and that revival queues the one run it costs.
 3. **Cursor.** The newer of the newest message stored before the interruption — any stored
    message when there was none — and the furthest message a run has reached since settling.
    A channel never settled has only what its runs reached, or the beginning of its history.
 
 - **A run stopped at the page limit continues by itself.** Its job queues the channel again,
   behind whatever is already waiting, so one sweep finishes a history of any length and the
-  other channels get their turn in between. The next run resumes from the advances of the
-  last one, however many live messages arrived meanwhile. A daemon stopped before that run
-  loses nothing: the newest run never completed, so the next sweep queues the channel.
+  other channels get their turn in between. A channel has one backfill waiting at most,
+  however many events ask for one. The next run resumes from the advances of the last one,
+  however many live messages arrived meanwhile. A daemon stopped before that run loses
+  nothing: the newest run never completed, so the next sweep queues the channel.
 - **A sweep speaks only for channels it could have queued.** A daemon killed between a sweep
   and its runs leaves the queued channels unsettled, because the sweep recorded them. A
   sweep that started while a thread was archived settles nothing there, whether it queued
@@ -806,8 +894,8 @@ known to be stored**, derived at query time by `backfillCursorOf` in three steps
 A backfill costs a REST request and two permanent rows even when it finds nothing, so a
 sweep that gave every channel one would make each reconnect as expensive as the server is
 wide. The sweep reads the last message id of every channel first — two requests for the
-whole server, `guild.channels.fetch()` and `guild.channels.fetchActiveThreads()`, both read
-fresh — and leaves a channel alone only when all of these hold:
+whole server, one for its channels and one for its active threads, neither kept in the
+discord.js cache — and leaves a channel alone only when all of these hold:
 
 - its newest backfill run completed;
 - the listing contains it;
@@ -827,8 +915,13 @@ and that run is what clears it.
   and then stays quiet.
 - **Channels that hold no messages stay out of the listing.** A forum's `last_message_id` is
   the id of its newest thread, not of a message.
-- **A kind of channel discord.js does not know stays out of the listing.** `fetch()` hands it
-  over as null; reading it would throw, and every sweep would fall back to every channel.
+- **A kind of channel discord.js does not know stays out of the listing.** Nothing says
+  whether it holds messages.
+- **A channel hidden from the bot, and every thread of one, stays out of the listing.** It has
+  to be tried for the gap to be marked or filled. That holds for one hidden when the listing
+  is asked for and for one hidden when it arrives: an answer about a channel shown in between
+  may be older than what was posted while it was hidden. A hidden category does not take its
+  visible channels with it.
 - **An id the store can never reach costs a run per sweep.** Discord keeps pointing at a
   channel's last message after it is deleted, so when the store never had that message the
   channel reads as behind until somebody posts again.
@@ -848,17 +941,18 @@ and without a second signal every reconnect would pay a REST backfill for every 
 bot ever saw. `channel_archivings` / `channel_unarchivings` carry that signal:
 
 - `recordChannelArchiving` and `recordChannelUnarchiving` append only on a transition,
-  driven by the `threadUpdate` / `threadCreate` snapshots the gateway observes live.
+  driven by the `threadUpdate` / `threadCreate` snapshots the gateway observes live and by
+  the thread list Discord sends when the bot gains access to a channel.
 - `recordIncomingMessage` records the unarchiving itself, in the message's own transaction
   and ahead of it, when a live message reaches a thread the store holds as archived. Posting
   revives a thread in Discord, and the message can be the only sign of it: after a restart an
   archived thread is not in discord.js's cache, and a `THREAD_UPDATE` for an uncached thread
   emits no `threadUpdate`. A backfilled message says nothing about the thread now, so it
-  records none. Should a live message ever reach a thread that stays archived, the next
-  reconnect archives it again and gives it one more run.
+  records none. Should a live message ever reach a thread that stays archived, it gets one
+  run then, and one more when the next reconnect archives it again.
 - `reconcileThreadArchivings` covers the daemon's downtime. Every reconnect fetches the
-  guild's currently-active threads (`guild.channels.fetchActiveThreads()`, read fresh —
-  the channel cache does not reflect archived state) and reconciles: known non-removed
+  guild's currently-active threads (`listActiveThreads`, read fresh — the channel cache
+  does not reflect archived state) and reconciles: known non-removed
   threads missing from that list are archived, archived threads back on it are unarchived.
   It runs before the sweep is enqueued. A failed fetch degrades to the old behavior — the
   connection is still recorded, the sweep still runs, and nothing is marked archived.
@@ -918,8 +1012,8 @@ rule it would be retried on every reconnect forever.
 - **A refusal settles nothing.** The cursor counts completed runs only, so a thread revived
   with access restored gets everything it missed.
 - **What this costs.** Messages missed in an archived thread the bot could not read stay
-  missing until the first reconnect after somebody posts in it again, even when access returns
-  first. Until then the thread reads `unavailable`.
+  missing until somebody posts in it again, even when access returns first. Until then the
+  thread reads `unavailable`.
 
 ### A channel Discord no longer has is removed
 
@@ -932,7 +1026,8 @@ the answer that it no longer exists is recorded as a `channel_removals` row.
 - **Only Unknown Channel (10003) counts, and only on the channel itself.** A removal cannot
   be taken back, so `makeChannelGoneChecker` asks Discord again, past the discord.js cache.
   Missing Access, Missing Permissions, any other 404, a 500, a timeout and a channel
-  discord.js cannot read all record nothing.
+  discord.js cannot read all record nothing, and a channel the gateway still lists is never
+  asked about.
 - **A refused run asks at once**, for channels and threads, archived or not. The run keeps
   its failure and refusal rows.
 - **A sweep asks about the threads it leaves out.** `listRefusedArchivedThreads` names the
@@ -959,14 +1054,18 @@ in it stays in the store, and catch-ups, mentions, counts and bookmarks still an
 
 ### A revived thread fills its gap
 
-A revived thread re-enters the sweep and its gap is filled at the next reconnect, even when it
-has archived again by then. A thread that was never archived is always a candidate. At a
-millisecond tie the thread is backfilled again, which costs one REST call and loses nothing.
+A revived thread gets a backfill the moment the bot hears of the revival, whichever event
+tells it first: a `threadUpdate`, the `threadCreate` Discord sends when the bot is added to a
+thread that already exists, or a live message in a thread the store holds as archived. It asks
+`listChannelsMissingHistory`, so the events that follow queue nothing more. A daemon stopped
+before that run loses nothing: the thread is back in the sweep, even when it has archived again
+by then. At a millisecond tie the thread is backfilled again, which costs one REST call and
+loses nothing.
 
 One gap waits longer. When a thread that is already archived is revived, posted in and
-archived again, all while the bot is disconnected, it is missing from the active threads at
-the next reconnect and has already had its final run, so nothing shows that it moved. Those
-messages are recovered at the first reconnect after somebody posts in the thread again.
+archived again, all while the bot is disconnected or its channel is hidden, it is not among
+the active threads afterwards and has already had its final run, so nothing shows that it
+moved. Those messages are recovered as soon as somebody posts in the thread again.
 
 ### Mentions mean what Discord means
 
@@ -1109,9 +1208,11 @@ plain data, and written in the same transaction as the revision they belong to.
 - **When Discord refused everything, the status is `nothingReadable`.** A bot invited without
   View Channel is refused everywhere, and "nothing to fix" would hide a store that collects
   nothing. The status needs one `unavailable` channel and no channel or thread, archived or
-  not, whose newest run completed. It is an overall status only: each channel still reads
-  `unavailable`. The rule is conservative on purpose. A bot that loses its access later keeps
-  every quiet channel at `completed`, because the sweep leaves those alone, so it reads
+  not, whose newest run completed. A bot that sees no channel stores none, so a completed
+  sweep with no channel in the store reads the same way; before the first sweep that store
+  reads `never`. It is an overall status only: each channel still reads `unavailable`. The
+  rule is conservative on purpose. A bot that loses Read Message History later keeps every
+  quiet channel at `completed`, because the sweep leaves those alone, so it reads
   `unavailable` with the refused channels named, and that copy leaves room for a channel the
   owner expected the bot to read. Asking only about active channels would alarm the owner of
   a server whose readable threads have all archived.

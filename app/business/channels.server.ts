@@ -2,7 +2,10 @@ import { applySchema } from 'composable-functions'
 import { type ExpressionBuilder, sql } from 'kysely'
 import { z } from 'zod'
 import { ownerContextSchema } from '~/business/auth.server'
-import { listChannelsSchema } from '~/business/channels.common'
+import {
+  listChannelsSchema,
+  nameDiscordGivesHiddenChannels,
+} from '~/business/channels.common'
 import { db } from '~/db/db.server'
 import type { DB } from '~/db/types'
 
@@ -15,6 +18,7 @@ function latestChannelDetailsOf(eb: ExpressionBuilder<DB, 'channels'>) {
     .selectFrom('channelDetailRevisions')
     .select('channelDetailRevisions.id')
     .whereRef('channelDetailRevisions.channelId', '=', 'channels.id')
+    .where('channelDetailRevisions.name', '!=', nameDiscordGivesHiddenChannels)
     .orderBy('channelDetailRevisions.createdAt', 'desc')
     .orderBy('channelDetailRevisions.id', 'desc')
     .limit(1)
@@ -66,6 +70,11 @@ function latestCategoryOf(eb: ExpressionBuilder<DB, 'channels'>) {
           'channelCategoryChanges.id',
         ])
         .whereRef('channelCategoryChanges.channelId', '=', 'channels.id')
+        .where(
+          'channelCategoryChanges.category',
+          '!=',
+          nameDiscordGivesHiddenChannels
+        )
         .unionAll(
           eb
             .selectFrom('channelCategoryClearings')

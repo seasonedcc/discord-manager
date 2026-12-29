@@ -35,6 +35,11 @@ const parityExemptions: ParityExemption[] = [
       'Tells the daemon which channels its backfill sweep may visit, and which to visit when Discord will not say what is new. The owner-facing channel listing is channels_list.',
   },
   {
+    functionName: 'ingestion.listChannelsMissingHistory',
+    reason:
+      'Tells the daemon which of the channels Discord just announced still need a backfill. The owner reads what each backfill produced through ingestion_status.',
+  },
+  {
     functionName: 'ingestion.listRefusedArchivedThreads',
     reason:
       'Tells the daemon which archived threads its backfill sweep leaves out because Discord refused them, so it can look up whether they still exist. The owner reads the threads the bot may not read through ingestion_status.',
@@ -88,6 +93,11 @@ const parityExemptions: ParityExemption[] = [
     functionName: 'ingestion.recordGatewayIdentification',
     reason:
       'Records which bot user the daemon authenticated as, read off the client the moment a shard is ready. The owner never chooses it, and reads it only as the answers to that bot showing up in mentions_list.',
+  },
+  {
+    functionName: 'ingestion.recordHiddenChannels',
+    reason:
+      'Records that Discord hid channels from the bot, called by the gateway daemon on a Discord channel event. The owner reads them as unavailable through ingestion_status.',
   },
   {
     functionName: 'ingestion.recordIncomingMessage',

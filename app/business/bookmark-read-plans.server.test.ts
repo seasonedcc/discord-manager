@@ -42,7 +42,7 @@ const bookmarkedMessageStep =
 
 const messageLookupSteps = [
   'SEARCH message_revisions USING COVERING INDEX message_revisions_message_id_created_at_id_index (message_id=?)',
-  'SEARCH channel_detail_revisions USING COVERING INDEX channel_detail_revisions_channel_id_created_at_id_index (channel_id=?)',
+  'SEARCH channel_detail_revisions USING INDEX channel_detail_revisions_channel_id_created_at_id_index (channel_id=?)',
   'SEARCH member_detail_revisions USING COVERING INDEX member_detail_revisions_member_id_created_at_id_index (member_id=?)',
 ]
 

@@ -182,6 +182,31 @@ describe('createThread', () => {
     expect(await telemetry.creations()).toHaveLength(1)
   })
 
+  it('groups a thread under the name its channel had before Discord hid it', async () => {
+    const guild = await createGuild()
+    const context = await ownerContext({ guildId: guild.id })
+    const channel = await createChannel({ guildId: guild.id, name: 'roadmap' })
+
+    await db()
+      .insertInto('channelDetailRevisions')
+      .values({
+        channelId: channel.id,
+        createdAt: '2099-01-01T00:00:00.000Z',
+        id: newId(),
+        isThread: 0,
+        name: '___hidden___',
+      })
+      .execute()
+
+    const { thread } = await fromSuccess(
+      createThread(openingTransport().transport)
+    )({ channelId: channel.id, name: `incident-${randomUUID()}` }, context)
+
+    expect(
+      await channelOnTheList(context, created(thread).channelId)
+    ).toMatchObject({ category: 'roadmap' })
+  })
+
   it('answers a created thread with the link that opens it in Discord', async () => {
     const { channel, context, guild } = await threadGround()
     const { discordChannelId, transport } = openingTransport()

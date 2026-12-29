@@ -3,6 +3,7 @@ import { setImmediate as letTheListenersFinish } from 'node:timers/promises'
 import Database from 'better-sqlite3'
 import { fromSuccess } from 'composable-functions'
 import {
+  ChannelFlagsBitField,
   ChannelType,
   Client,
   CloseCodes,
@@ -57,6 +58,7 @@ import {
   type ObservedMessage,
   handleChannelRemoval,
   handleChannelSnapshot,
+  handleChannelsHidden,
   handleGatewayConnected,
   handleGatewayDisconnected,
   handleGatewayHeartbeat,
@@ -972,8 +974,10 @@ function deliveredMessage({
       username: `username-${randomUUID()}`,
     },
     channel: {
+      flags: new ChannelFlagsBitField(),
       guildId: configuredGuildId,
       id: randomUUID(),
+      isDMBased: () => false,
       isTextBased: () => true,
       isThread: () => false,
       name: `channel-${randomUUID()}`,
@@ -1139,13 +1143,20 @@ function fakeGatewayClient<Fired>({
   }
 
   return {
-    channels: { cache: new Collection() },
+    channels: { _add: () => {}, cache: new Collection() },
     guilds: {
       cache: new Collection([
-        [configuredGuildId, { channels: { fetchActiveThreads } }],
+        [configuredGuildId, { channels: { cache: new Collection() } }],
       ]),
     },
     on,
+    rest: {
+      get: async () => {
+        const { threads } = await fetchActiveThreads()
+
+        return { threads: [...threads.keys()].map((id) => ({ id })) }
+      },
+    },
     user: botDiscordUserId ? { id: botDiscordUserId } : undefined,
     ws: { on },
   } as unknown as Client
@@ -2814,6 +2825,36 @@ describe('registerGatewayListeners', () => {
     expect(await removalsOf(elsewhere)).toHaveLength(0)
   })
 
+  it.each(['backfill_runs', 'backfill_run_failures', 'backfill_run_refusals'])(
+    'stops the daemon, with nothing half recorded, when the store refuses the %s row of a channel Discord hid',
+    async (table) => {
+      const guild = await configuredGuild()
+      const known = await createChannel({ guildId: guild.id })
+      const daemon = stoppableDaemon()
+
+      await whileTheStoreRefuses(table, async () => {
+        await expect(
+          handleChannelsHidden([known.discordChannelId])
+        ).rejects.toThrow(daemonStopped)
+      })
+
+      expect(daemon.exit).toHaveBeenCalledWith(1)
+      expect(daemon.report).toHaveBeenCalledWith(
+        expect.stringMatching(/^Discord hid a channel from the bot, but/),
+        expect.any(Error)
+      )
+      expect(
+        await db()
+          .selectFrom('backfillRuns')
+          .select('id')
+          .where('channelId', '=', known.id)
+          .execute()
+      ).toEqual([])
+
+      daemon.restore()
+    }
+  )
+
   it.each([Events.ChannelCreate, Events.ChannelUpdate])(
     'stores what holds messages of its own, and nothing else, when %s announces it',
     async (event) => {
@@ -3150,8 +3191,10 @@ describe('observeReactions', () => {
 
 describe('makeChannelHistoryFetcher', () => {
   const readableTextChannel = {
+    flags: new ChannelFlagsBitField(),
     isDMBased: () => false,
     isTextBased: () => true,
+    isThread: () => false,
     isVoiceBased: () => false,
     permissionsFor: () => null,
   }

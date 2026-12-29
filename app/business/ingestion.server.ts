@@ -63,10 +63,15 @@ const nowInstant = sql<string>`strftime('%Y-%m-%dT%H:%M:%fZ','now')`
 const observedChannelSchema = z.object({
   category: z.string().optional(),
   discordChannelId: z.string().min(1),
+  isCategoryHidden: z.boolean().default(false),
   isThread: z.boolean(),
   name: z.string().min(1),
   position: z.number().int().optional(),
   topic: z.string().optional(),
+})
+
+const listChannelsMissingHistorySchema = z.object({
+  discordChannelIds: z.array(z.string().min(1)),
 })
 
 const reconcileThreadArchivingsSchema = z.object({
@@ -95,6 +100,10 @@ const recordGatewayHeartbeatSchema = z.object({})
 
 const recordGatewayIdentificationSchema = z.object({
   botDiscordUserId: z.string().min(1),
+})
+
+const recordHiddenChannelsSchema = z.object({
+  discordChannelIds: z.array(z.string().min(1)),
 })
 
 const recordIncomingMessageSchema = z.object({
@@ -369,7 +378,9 @@ async function findOrCreateChannel(
   }
 
   await recordChannelTopic(trx, record.id, channel.topic)
-  await recordChannelCategory(trx, record.id, channel.category)
+  if (!channel.isCategoryHidden) {
+    await recordChannelCategory(trx, record.id, channel.category)
+  }
   await recordChannelPosition(trx, record.id, channel.position)
 
   return record
@@ -765,9 +776,8 @@ const recordIncomingMessage = applySchema(
       const channel = await findOrCreateChannel(trx, guild.id, input.channel)
       const member = await findOrCreateMember(trx, input.author)
 
-      await recordUnarchivingIfArchived(trx, channel.id)
-
-      return await insertMessageWithFirstRevision(trx, {
+      const revival = await recordUnarchivingIfArchived(trx, channel.id)
+      const message = await insertMessageWithFirstRevision(trx, {
         attachments: input.attachments,
         authorMemberId: member.id,
         channelId: channel.id,
@@ -778,6 +788,8 @@ const recordIncomingMessage = applySchema(
         mentionedDiscordUserIds: input.mentionedDiscordUserIds,
         repliedTo: input.repliedTo,
       })
+
+      return { ...message, revivedItsThread: revival !== undefined }
     })
 })
 
@@ -1354,7 +1366,13 @@ function newestSweepStartVouchingFor({
     .limit(1)
 }
 
-function firstInterruptionSince(settledAt: Expression<string | null>) {
+function firstInterruptionSince({
+  channelId,
+  settledAt,
+}: {
+  channelId: Expression<string>
+  settledAt: Expression<string | null>
+}) {
   const connectedBefore = db()
     .selectFrom('gatewayConnections')
     .select(({ fn }) => fn.max('gatewayConnections.createdAt').as('at'))
@@ -1380,6 +1398,25 @@ function firstInterruptionSince(settledAt: Expression<string | null>) {
             .where('gatewayDisconnections.createdAt', '>=', ({ fn, val }) =>
               fn.coalesce(connectedBefore, val(''))
             )
+        )
+        .unionAll(
+          db()
+            .selectFrom('backfillRuns')
+            .select(({ fn }) =>
+              fn.min<string | null>('backfillRuns.createdAt').as('at')
+            )
+            .where('backfillRuns.channelId', '=', channelId)
+            .where('backfillRuns.createdAt', '>=', settledAt)
+            .where(runWasRefused)
+        )
+        .unionAll(
+          db()
+            .selectFrom('channelUnarchivings')
+            .select(({ fn }) =>
+              fn.min<string | null>('channelUnarchivings.createdAt').as('at')
+            )
+            .where('channelUnarchivings.channelId', '=', channelId)
+            .where('channelUnarchivings.createdAt', '>=', settledAt)
         )
         .as('interruptions')
     )
@@ -1436,14 +1473,13 @@ function backfillCursorOf(eb: ExpressionBuilder<DB, 'channels'>) {
     .with(
       (cte) => cte('interrupted').materialized(),
       (qb) =>
-        qb
-          .selectFrom('settled')
-          .select(({ ref }) => [
-            'settled.settledAt',
-            firstInterruptionSince(ref('settled.settledAt')).as(
-              'interruptedAt'
-            ),
-          ])
+        qb.selectFrom('settled').select(({ ref }) => [
+          'settled.settledAt',
+          firstInterruptionSince({
+            channelId: eb.ref('channels.id'),
+            settledAt: ref('settled.settledAt'),
+          }).as('interruptedAt'),
+        ])
     )
     .selectFrom('interrupted')
     .select(({ cast, fn, lit, ref }) => {
@@ -1782,6 +1818,111 @@ function newestBackfillRunOf(eb: ExpressionBuilder<DB, 'channels'>) {
     .limit(1)
 }
 
+function ingestedChannelsAmong(
+  database: Kysely<DB>,
+  discordChannelIds: string[],
+  guildId: string
+) {
+  return database
+    .selectFrom('channels')
+    .innerJoin('guilds', 'guilds.id', 'channels.guildId')
+    .select('channels.id')
+    .where('channels.discordChannelId', 'in', discordChannelIds)
+    .where('guilds.discordGuildId', '=', guildId)
+    .where(isNotRemoved)
+}
+
+const listChannelsMissingHistory = applySchema(
+  listChannelsMissingHistorySchema,
+  ingestionContextSchema
+)(
+  async ({ discordChannelIds }, context) =>
+    await ingestedChannelsAmong(db(), discordChannelIds, context.owner.guildId)
+      .where((eb) =>
+        eb.not(
+          eb.exists(
+            eb
+              .selectFrom('backfillRuns')
+              .select('backfillRuns.id')
+              .where('backfillRuns.id', '=', newestBackfillRunOf(eb))
+              .where(runCompleted)
+              .where((run) =>
+                run.not(
+                  run.exists(
+                    run
+                      .selectFrom('channelUnarchivings')
+                      .select('channelUnarchivings.id')
+                      .whereRef(
+                        'channelUnarchivings.channelId',
+                        '=',
+                        'backfillRuns.channelId'
+                      )
+                      .whereRef(
+                        'channelUnarchivings.createdAt',
+                        '>=',
+                        'backfillRuns.createdAt'
+                      )
+                  )
+                )
+              )
+          )
+        )
+      )
+      .execute()
+)
+
+const recordHiddenChannels = applySchema(
+  recordHiddenChannelsSchema,
+  ingestionContextSchema
+)(
+  async ({ discordChannelIds }, context) =>
+    await db()
+      .transaction()
+      .execute(async (trx) => {
+        const channels = await ingestedChannelsAmong(
+          trx,
+          discordChannelIds,
+          context.owner.guildId
+        )
+          .where((eb) =>
+            eb.not(
+              eb.exists(
+                eb
+                  .selectFrom('backfillRuns')
+                  .select('backfillRuns.id')
+                  .where('backfillRuns.id', '=', newestBackfillRunOf(eb))
+                  .where(runWasRefused)
+              )
+            )
+          )
+          .execute()
+        const runs = channels.map((channel) => ({
+          channelId: channel.id,
+          id: newId(),
+        }))
+
+        if (runs.length === 0) return { channelIds: [] }
+
+        await trx.insertInto('backfillRuns').values(runs).execute()
+        await trx
+          .insertInto('backfillRunFailures')
+          .values(
+            runs.map((run) => ({
+              backfillRunId: run.id,
+              errorMessage: 'Discord hid the channel from the bot',
+              id: newId(),
+            }))
+          )
+          .execute()
+        await trx
+          .insertInto('backfillRunRefusals')
+          .values(runs.map((run) => ({ backfillRunId: run.id, id: newId() })))
+          .execute()
+
+        return { channelIds: runs.map((run) => run.channelId) }
+      })
+)
+
 function upToDateChannelsAmong(lastMessageIds: ChannelLastMessageId[]) {
   return db()
     .selectFrom(
@@ -1961,7 +2102,8 @@ const backfillChannel = makeJob(
     if (outcome === 'stopped_at_the_page_limit') {
       backfillChannel.enqueue({ channelId, fetchChannelHistory, isChannelGone })
     }
-  }
+  },
+  { dedupe: ({ channelId }) => channelId }
 )
 
 const recordRemovalsOfGoneThreads = makeJob(
@@ -2030,6 +2172,8 @@ export {
   backfillIngestedChannels,
   listBackfillableChannels,
   listBackfillableChannelsSchema,
+  listChannelsMissingHistory,
+  listChannelsMissingHistorySchema,
   listRefusedArchivedThreads,
   listRefusedArchivedThreadsSchema,
   reconcileThreadArchivings,
@@ -2052,6 +2196,8 @@ export {
   recordGatewayHeartbeatSchema,
   recordGatewayIdentification,
   recordGatewayIdentificationSchema,
+  recordHiddenChannels,
+  recordHiddenChannelsSchema,
   recordIncomingMessage,
   recordIncomingMessageSchema,
   recordMessageDeletion,
