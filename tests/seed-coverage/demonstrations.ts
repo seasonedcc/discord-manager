@@ -10,6 +10,7 @@ import {
   listBookmarks,
   resolveBookmark,
   retireBookmarkReason,
+  setBookmarkNote,
   setBookmarkReason,
   snoozeBookmark,
 } from '~/business/bookmarks.server'
@@ -30,6 +31,7 @@ type ToolName =
   | 'bookmarks_add'
   | 'bookmarks_list'
   | 'bookmarks_resolve'
+  | 'bookmarks_set_note'
   | 'bookmarks_set_reason'
   | 'bookmarks_snooze'
   | 'channels_access'
@@ -115,6 +117,20 @@ async function aBookmarkFiledOutsideInbox(context: OwnerContext) {
   }
 
   return filed
+}
+
+async function aBookmarkCarryingANote(context: OwnerContext) {
+  const noted = (await bookmarksOnTheList(context)).find(
+    ({ note }) => note !== null
+  )
+
+  if (!noted) {
+    throw new Error(
+      'no seeded bookmark carries a note, so nothing shows what a note adds to a message'
+    )
+  }
+
+  return noted
 }
 
 async function reasonsBookmarksCanBeFiledUnder(context: OwnerContext) {
@@ -499,7 +515,8 @@ const seedDemonstrations: Record<
     },
   },
   bookmarks_list: {
-    demonstrates: 'bookmarks waiting on the owner, each filed under a reason',
+    demonstrates:
+      'bookmarks waiting on the owner, each filed under a reason, one of them with a note saying what it needs',
     prove: async (context) => {
       const bookmarks = await bookmarksOnTheList(context)
 
@@ -523,9 +540,16 @@ const seedDemonstrations: Record<
         )
       }
 
+      if (!bookmarks.some(({ note }) => note === null)) {
+        throw new Error(
+          'every seeded bookmark carries a note, so a 🔖 capture waiting for one never shows'
+        )
+      }
+
+      const { note } = await aBookmarkCarryingANote(context)
       const reasonNames = new Set(bookmarks.map(({ reasonName }) => reasonName))
 
-      return `${bookmarks.length} bookmarks under ${reasonNames.size} reasons`
+      return `${bookmarks.length} bookmarks under ${reasonNames.size} reasons, one of them noted "${note}"`
     },
   },
   messages_send_status: {
@@ -597,6 +621,39 @@ const seedDemonstrations: Record<
       }
 
       return `filed a bookmark under ${filed.reasonName}`
+    },
+  },
+  bookmarks_set_note: {
+    demonstrates: 'a seeded note updated as things move, then taken off',
+    prove: async (context) => {
+      const { messageId, note: seeded } = await aBookmarkCarryingANote(context)
+      const noteOnTheList = async () =>
+        (await bookmarksOnTheList(context)).find(
+          (bookmark) => bookmark.messageId === messageId
+        )?.note
+      const updated = 'The release moved to Monday, so your review can wait.'
+
+      await fromSuccess(setBookmarkNote)({ messageId, note: updated }, context)
+
+      const afterTheUpdate = await noteOnTheList()
+
+      if (afterTheUpdate !== updated) {
+        throw new Error(
+          `updating the seeded note left the bookmark reading "${afterTheUpdate}"`
+        )
+      }
+
+      await fromSuccess(setBookmarkNote)({ messageId, note: null }, context)
+
+      const afterTheRemoval = await noteOnTheList()
+
+      if (afterTheRemoval !== null) {
+        throw new Error(
+          `removing the note left the bookmark reading "${afterTheRemoval}"`
+        )
+      }
+
+      return `updated "${seeded}" to "${updated}", then took it off`
     },
   },
   bookmark_reasons_add: {
