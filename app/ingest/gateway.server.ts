@@ -598,9 +598,12 @@ function makeLastMessageIdsFetcher(client: Client): FetchLastMessageIds {
 
     if (!guild) throw new Error('The bot is not in the configured server')
 
+    const hiddenBefore = guild.channels.cache.filter(isHiddenFromTheBot)
     const channels = await listChannels(client, guild.id)
     const threads = await listActiveThreads(client, guild.id)
-    const hidden = guild.channels.cache.filter(isHiddenFromTheBot)
+    const hidden = hiddenBefore.concat(
+      guild.channels.cache.filter(isHiddenFromTheBot)
+    )
 
     return [
       ...channels.filter(({ id }) => !hidden.has(id)),

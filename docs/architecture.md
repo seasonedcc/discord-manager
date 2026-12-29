@@ -787,8 +787,10 @@ shares.
   discord.js had before, so any edit of a visible channel does the same. A channel needs a
   backfill when its newest run did not complete, when it has none, or when it is a thread
   unarchived since that run started. A run in progress counts as not completed, because it may
-  have read Discord before the channel was hidden. An archived thread is left to its own
-  `threadUpdate`: one the store does not know would otherwise be stored as active.
+  have read Discord before the channel was hidden. An archived thread is left out: one the
+  store does not know would otherwise be stored as active. Discord sends no `threadUpdate`
+  for a thread when its channel is renamed, so an archived one keeps the old channel name as
+  its category until it is active again.
 - **The thread list settles which threads archived meanwhile.** discord.js remembers the
   threads of a hidden channel as they were, so a `channelUpdate` records nothing about their
   archived state. The `THREAD_LIST_SYNC` that Discord sends when the bot gains access names
@@ -916,7 +918,9 @@ and that run is what clears it.
 - **A kind of channel discord.js does not know stays out of the listing.** Nothing says
   whether it holds messages.
 - **A channel hidden from the bot, and every thread of one, stays out of the listing.** It has
-  to be tried and refused for the gap to be marked. A hidden category does not take its
+  to be tried for the gap to be marked or filled. That holds for one hidden when the listing
+  is asked for and for one hidden when it arrives: an answer about a channel shown in between
+  may be older than what was posted while it was hidden. A hidden category does not take its
   visible channels with it.
 - **An id the store can never reach costs a run per sweep.** Discord keeps pointing at a
   channel's last message after it is deleted, so when the store never had that message the

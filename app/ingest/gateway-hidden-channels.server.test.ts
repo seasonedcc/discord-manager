@@ -998,6 +998,59 @@ describe('registerGatewayListeners', () => {
     }
   )
 
+  it.each([{ kept: 'a channel' }, { kept: 'an active thread' }])(
+    'brings back what was missed in $kept that is shown while a sweep asks what Discord lists',
+    async ({ kept }) => {
+      const known = aChannel({ isListedWhileHidden: kept === 'a channel' })
+      const thread = aThreadOf(known, {
+        isListedWhileHidden: kept === 'an active thread',
+      })
+      const listed = kept === 'a channel' ? known : thread
+      const discord = discordHolding(aChannel(), known, thread)
+      const lastSession = await discord.startTheBot()
+
+      await lastSession.connect()
+      await runEveryJob()
+      known.isHidden = true
+
+      const bot = await discord.startTheBot()
+
+      await bot.connect()
+      bot.whileDiscordAnswers(
+        kept === 'a channel' ? 'the channels' : 'the threads',
+        async () => {
+          listed.messageIds.push(nextSnowflake())
+          await bot.reveal(known)
+          await bot.syncThreadsOf(known)
+        }
+      )
+      await runEveryJob()
+      await bot.post(listed)
+      await runEveryJob()
+
+      expect(await readMessagesOf(listed)).toMatchObject({
+        messageIds: listed.messageIds,
+      })
+    }
+  )
+
+  it('leaves a channel hidden while Discord answers, and its thread, out of what a sweep compares with', async () => {
+    const open = aChannel()
+    const known = aChannel()
+    const thread = aThreadOf(known)
+    const bot = await discordHolding(open, known, thread).startTheBot()
+
+    await bot.connect()
+    bot.whileDiscordAnswers('the threads', () => bot.hide(known))
+
+    expect(await bot.transports.fetchLastMessageIds()).toEqual([
+      {
+        discordChannelId: open.id,
+        lastDiscordMessageId: open.messageIds.at(-1),
+      },
+    ])
+  })
+
   it('leaves a quiet channel alone when only its category is hidden', async () => {
     const category = aCategory({ isHidden: true })
     const open = aChannel({ parentId: category.id })
