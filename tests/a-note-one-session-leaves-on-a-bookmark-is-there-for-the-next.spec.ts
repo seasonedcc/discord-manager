@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { openMcpSession } from './mcp-client'
 import { fixtures } from './seed'
-import { waitForTheStoreClockToTick } from './seed/clock'
 import { feed } from './seed/feed'
 import { test } from './spec'
 
@@ -63,8 +62,6 @@ test('a note one session leaves on a bookmark is there for the next', async () =
 
   assert.equal(await noteReadWhileTriaging(), why)
 
-  await waitForTheStoreClockToTick()
-
   const whatIsLeft = 'They agreed on the date, only your OK is missing.'
   const updated = await triaging.call<NotedBookmark>('bookmarks_set_note', {
     messageId: message.id,
@@ -80,8 +77,6 @@ test('a note one session leaves on a bookmark is there for the next', async () =
   })
 
   assert.equal(filedAgain.bookmark.note, whatIsLeft)
-
-  await waitForTheStoreClockToTick()
 
   const newQuestion = 'The date moved again. They need you to pick a new one.'
   const notedAgain = await filing.call<NotedBookmark>('bookmarks_add', {
@@ -105,8 +100,6 @@ test('a note one session leaves on a bookmark is there for the next', async () =
   })
 
   assert.equal(await noteReadWhileTriaging(), newQuestion)
-
-  await waitForTheStoreClockToTick()
 
   const removed = await triaging.call<NotedBookmark>('bookmarks_set_note', {
     messageId: message.id,
