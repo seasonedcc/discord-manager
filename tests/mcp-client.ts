@@ -13,6 +13,7 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import type { Tool } from '@modelcontextprotocol/sdk/types.js'
 import { recordToolCall } from './coverage/gate'
 import { nextDiscordId } from './discord-ids'
+import { waitForTheStoreClockToTick } from './seed/clock'
 
 const repositoryRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -672,6 +673,7 @@ async function openSession(transport: Transport, discord: DiscordDouble) {
     const result = await client.callTool({ arguments: input, name })
 
     recordToolCall(name)
+    await waitForTheStoreClockToTick()
 
     const content = result.content as { text?: string }[]
     const text = content.map((part) => part.text ?? '').join('')

@@ -220,6 +220,7 @@ A retried spec reruns against the same per-run store, so a spec is correct only 
 
 - One rolling anchor, computed once in SQL off `strftime('%Y-%m-%dT%H:%M:%fZ','now')`, exported through fixtures.
 - No `Date.now()` in the seed, and no absolute date in a spec. A hardcoded `'2027-06-01'` silently becomes a past date once the wall clock passes it, flipping every window-derived reading.
+- Two processes writing in the same millisecond leave their events in no particular order. `session.call(...)` and every `feed` function that records something let the store's clock tick before they return, so a spec that awaits them one after another gets the order it wrote. Calls started together get none.
 - Timestamps cross the MCP boundary as ISO strings; a spec asserts the fixture's value, never a restated or reformatted one.
 - Seeded history must not backdate rows relative to configuration created moments earlier — on a fresh store that inverts the causal order the product assumes.
 
