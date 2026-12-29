@@ -46,7 +46,7 @@ const bookmarksTools: McpTool[] = [
   {
     name: 'bookmarks_resolve',
     description:
-      'Clear a bookmark you have dealt with, leaving the 🔖 reaction in Discord untouched. The note on the bookmark ends there: bookmark the message again and it starts without one.',
+      'Clear a bookmark you have dealt with, leaving the 🔖 reaction in Discord untouched. Its reason, its note and any snooze end there: bookmark the message again and it starts over, in Inbox unless you give it a reason.',
     inputSchema: resolveBookmarkSchema,
     readOnly: false,
     wraps: ['bookmarks.resolveBookmark'],

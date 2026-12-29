@@ -57,7 +57,15 @@ async function createReason(
 
 async function recordBookmarkEventsAtOneInstant(
   messageId: string,
-  events: ('addition' | 'note' | 'note clearing' | 'removal')[]
+  events: (
+    | 'addition'
+    | 'note'
+    | 'note clearing'
+    | 'reason'
+    | 'removal'
+    | 'snooze'
+  )[],
+  reasonId: string = inboxBookmarkReasonId
 ) {
   const createdAt = '2099-03-01T00:00:00.000Z'
 
@@ -71,6 +79,16 @@ async function recordBookmarkEventsAtOneInstant(
         .execute()
     } else if (event === 'note clearing') {
       await db().insertInto('bookmarkNoteClearings').values(values).execute()
+    } else if (event === 'reason') {
+      await db()
+        .insertInto('bookmarkReasonAssignments')
+        .values({ ...values, reasonId })
+        .execute()
+    } else if (event === 'snooze') {
+      await db()
+        .insertInto('bookmarkSnoozes')
+        .values({ ...values, until: '2999-01-01T00:00:00.000Z' })
+        .execute()
     } else {
       await db()
         .insertInto(
@@ -115,6 +133,10 @@ async function aMessageTheOwnerCanBookmark() {
     },
   }
 }
+
+type BookmarkableMessage = Awaited<
+  ReturnType<typeof aMessageTheOwnerCanBookmark>
+>
 
 function requireRecorded(
   result: Awaited<ReturnType<typeof recordOwnerBookmarkReactionClearing>>
@@ -854,6 +876,26 @@ describe('resolveBookmark', () => {
 })
 
 describe('snoozeBookmark', () => {
+  it('leaves nothing behind when the bookmark is resolved at the same moment', async () => {
+    const { context, messageId, ownerReaction } =
+      await aMessageTheOwnerCanBookmark()
+
+    requireRecorded(await recordOwnerBookmarkReaction(ownerReaction, context))
+    await Promise.all([
+      fromSuccess(resolveBookmark)({ messageId }, context),
+      snoozeBookmark({ messageId, until: '2999-01-01T00:00:00.000Z' }, context),
+    ])
+    requireRecorded(await recordOwnerBookmarkReaction(ownerReaction, context))
+
+    const { bookmarks } = await fromSuccess(listBookmarks)(
+      { includeSnoozed: true },
+      context
+    )
+
+    expect(bookmarks).toHaveLength(1)
+    expect(bookmarks[0].snoozedUntil).toBeNull()
+  })
+
   it('records the snooze deadline', async () => {
     const guild = await createGuild()
     const channel = await createChannel({ guildId: guild.id })
@@ -1675,6 +1717,110 @@ describe('listBookmarks', () => {
     }
   )
 
+  it('keeps the reason and the snooze when the owner reacts with 🔖 to a message already bookmarked', async () => {
+    const { context, link, messageId, ownerReaction } =
+      await aMessageTheOwnerCanBookmark()
+    const reason = await createReason(context)
+
+    await fromSuccess(addBookmarkByLink)(
+      { messageLink: link, reasonId: reason.reasonId },
+      context
+    )
+    await fromSuccess(snoozeBookmark)(
+      { messageId, until: '2999-01-01T00:00:00.000Z' },
+      context
+    )
+    requireRecorded(await recordOwnerBookmarkReaction(ownerReaction, context))
+
+    const { bookmarks } = await fromSuccess(listBookmarks)(
+      { includeSnoozed: true },
+      context
+    )
+
+    expect(bookmarks).toHaveLength(1)
+    expect(bookmarks[0]).toMatchObject({
+      reasonId: reason.reasonId,
+      snoozedUntil: '2999-01-01T00:00:00.000Z',
+    })
+  })
+
+  it.each([
+    [
+      'a resolve',
+      ({ context, messageId }: BookmarkableMessage) =>
+        fromSuccess(resolveBookmark)({ messageId }, context),
+    ],
+    [
+      'an un-reaction',
+      async ({ context, ownerReaction }: BookmarkableMessage) =>
+        requireRecorded(
+          await recordOwnerBookmarkReactionRemoval(ownerReaction, context)
+        ),
+    ],
+  ] as const)(
+    'starts in Inbox and awake when the message is bookmarked again after %s',
+    async (_ending, endTheBookmark) => {
+      const message = await aMessageTheOwnerCanBookmark()
+      const { context, messageId, ownerReaction } = message
+      const reason = await createReason(context)
+
+      requireRecorded(await recordOwnerBookmarkReaction(ownerReaction, context))
+      await fromSuccess(setBookmarkReason)(
+        { messageId, reasonId: reason.reasonId },
+        context
+      )
+      await fromSuccess(snoozeBookmark)(
+        { messageId, until: '2999-01-01T00:00:00.000Z' },
+        context
+      )
+      await endTheBookmark(message)
+      requireRecorded(await recordOwnerBookmarkReaction(ownerReaction, context))
+
+      const { bookmarks } = await fromSuccess(listBookmarks)({}, context)
+      const filedUnderTheOldReason = await fromSuccess(listBookmarks)(
+        { includeSnoozed: true, reasonId: reason.reasonId },
+        context
+      )
+      const { reasons } = await fromSuccess(listBookmarkReasons)({}, context)
+      const countOf = (reasonId: string) =>
+        reasons.find((listed) => listed.reasonId === reasonId)?.bookmarkCount
+
+      expect(bookmarks).toHaveLength(1)
+      expect(bookmarks[0]).toMatchObject({
+        messageId,
+        reasonId: inboxBookmarkReasonId,
+        snoozedUntil: null,
+      })
+      expect(filedUnderTheOldReason.bookmarks).toEqual([])
+      expect(countOf(reason.reasonId)).toBe(0)
+      expect(countOf(inboxBookmarkReasonId)).toBe(1)
+    }
+  )
+
+  it.each([
+    ['before', ['removal', 'reason', 'snooze', 'addition'], true],
+    ['after', ['reason', 'snooze', 'removal', 'addition'], false],
+  ] as const)(
+    'follows the removal recorded just %s a reason and a snooze at the same instant',
+    async (_order, events, standing) => {
+      const { context, messageId } = await aMessageTheOwnerCanBookmark()
+      const { reasonId } = await createReason(context)
+
+      await recordBookmarkEventsAtOneInstant(messageId, [...events], reasonId)
+
+      const { bookmarks } = await fromSuccess(listBookmarks)(
+        { includeSnoozed: true },
+        context
+      )
+
+      expect(bookmarks).toHaveLength(1)
+      expect(bookmarks[0]).toMatchObject({
+        reasonId: standing ? reasonId : inboxBookmarkReasonId,
+        snoozedUntil: standing ? '2999-01-01T00:00:00.000Z' : null,
+      })
+    }
+  )
+
   it('hides a snoozed bookmark until it is asked for', async () => {
     const guild = await createGuild()
     const channel = await createChannel({ guildId: guild.id })
@@ -2438,24 +2584,16 @@ describe('listBookmarkReasons', () => {
       reason: await createReason(context),
     }
 
-    await recordBookmarkEventsAtOneInstant(resolvedLast.message.id, [
-      'addition',
-      'removal',
-    ])
-    await recordBookmarkEventsAtOneInstant(bookmarkedLast.message.id, [
-      'removal',
-      'addition',
-    ])
-    await db()
-      .insertInto('bookmarkReasonAssignments')
-      .values(
-        [resolvedLast, bookmarkedLast].map(({ message, reason }) => ({
-          id: newId(),
-          messageId: message.id,
-          reasonId: reason.reasonId,
-        }))
-      )
-      .execute()
+    await recordBookmarkEventsAtOneInstant(
+      resolvedLast.message.id,
+      ['addition', 'removal', 'reason'],
+      resolvedLast.reason.reasonId
+    )
+    await recordBookmarkEventsAtOneInstant(
+      bookmarkedLast.message.id,
+      ['removal', 'addition', 'reason'],
+      bookmarkedLast.reason.reasonId
+    )
 
     const { reasons } = await fromSuccess(listBookmarkReasons)({}, context)
     const countOf = ({ reason }: typeof resolvedLast) =>
@@ -2514,6 +2652,27 @@ describe('listBookmarkReasons', () => {
 })
 
 describe('setBookmarkReason', () => {
+  it('leaves nothing behind when the bookmark is resolved at the same moment', async () => {
+    const { context, messageId, ownerReaction } =
+      await aMessageTheOwnerCanBookmark()
+    const { reasonId } = await createReason(context)
+
+    requireRecorded(await recordOwnerBookmarkReaction(ownerReaction, context))
+    await Promise.all([
+      fromSuccess(resolveBookmark)({ messageId }, context),
+      setBookmarkReason({ messageId, reasonId }, context),
+    ])
+    requireRecorded(await recordOwnerBookmarkReaction(ownerReaction, context))
+
+    const { bookmarks } = await fromSuccess(listBookmarks)(
+      { includeSnoozed: true },
+      context
+    )
+
+    expect(bookmarks).toHaveLength(1)
+    expect(bookmarks[0].reasonId).toBe(inboxBookmarkReasonId)
+  })
+
   it('appends the assignment that sorts a bookmark into a reason', async () => {
     const guild = await createGuild()
     const channel = await createChannel({ guildId: guild.id })

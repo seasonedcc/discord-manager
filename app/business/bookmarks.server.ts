@@ -153,17 +153,19 @@ function standingReactionsOfTheMessage(ownerDiscordUserId: string) {
     .select(reactionsAsJsonArray)
 }
 
+function bookmarkRemovalsOf(messageId: Expression<string>) {
+  return db()
+    .selectFrom('bookmarkRemovals')
+    .select(['bookmarkRemovals.id', 'bookmarkRemovals.createdAt'])
+    .where('bookmarkRemovals.messageId', '=', messageId)
+}
+
 function latestBookmarkEventOf(messageId: Expression<string>) {
   const latestBookmarkEvents = db()
     .selectFrom('bookmarkAdditions')
     .select(['bookmarkAdditions.id', 'bookmarkAdditions.createdAt'])
     .where('bookmarkAdditions.messageId', '=', messageId)
-    .unionAll(
-      db()
-        .selectFrom('bookmarkRemovals')
-        .select(['bookmarkRemovals.id', 'bookmarkRemovals.createdAt'])
-        .where('bookmarkRemovals.messageId', '=', messageId)
-    )
+    .unionAll(bookmarkRemovalsOf(messageId))
     .orderBy('createdAt', 'desc')
     .orderBy('id', 'desc')
     .limit(1)
@@ -224,24 +226,37 @@ function latestReasonDetailsOf(reasonId: Expression<string>) {
     .limit(1)
 }
 
-function latestReasonAssignmentOf(eb: ExpressionBuilder<DB, 'messages'>) {
-  return eb
+function latestReasonAssignmentOf(messageId: Expression<string>) {
+  const latestReasonEvents = db()
     .selectFrom('bookmarkReasonAssignments')
-    .select('bookmarkReasonAssignments.id')
-    .whereRef('bookmarkReasonAssignments.messageId', '=', 'messages.id')
-    .orderBy('bookmarkReasonAssignments.createdAt', 'desc')
-    .orderBy('bookmarkReasonAssignments.id', 'desc')
+    .select([
+      'bookmarkReasonAssignments.id',
+      'bookmarkReasonAssignments.createdAt',
+    ])
+    .where('bookmarkReasonAssignments.messageId', '=', messageId)
+    .unionAll(bookmarkRemovalsOf(messageId))
+    .orderBy('createdAt', 'desc')
+    .orderBy('id', 'desc')
     .limit(1)
+
+  return db()
+    .selectFrom(latestReasonEvents.as('latestReasonEvents'))
+    .select('latestReasonEvents.id')
 }
 
-function latestSnoozeOf(eb: ExpressionBuilder<DB, 'messages'>) {
-  return eb
+function latestSnoozeOf(messageId: Expression<string>) {
+  const latestSnoozeEvents = db()
     .selectFrom('bookmarkSnoozes')
-    .select('bookmarkSnoozes.id')
-    .whereRef('bookmarkSnoozes.messageId', '=', 'messages.id')
-    .orderBy('bookmarkSnoozes.createdAt', 'desc')
-    .orderBy('bookmarkSnoozes.id', 'desc')
+    .select(['bookmarkSnoozes.id', 'bookmarkSnoozes.createdAt'])
+    .where('bookmarkSnoozes.messageId', '=', messageId)
+    .unionAll(bookmarkRemovalsOf(messageId))
+    .orderBy('createdAt', 'desc')
+    .orderBy('id', 'desc')
     .limit(1)
+
+  return db()
+    .selectFrom(latestSnoozeEvents.as('latestSnoozeEvents'))
+    .select('latestSnoozeEvents.id')
 }
 
 function latestRevisionOf(eb: ExpressionBuilder<DB, 'messages'>) {
@@ -285,6 +300,15 @@ function standingBookmarks(database: Kysely<DB> = db()) {
         latestBookmarkEventOf(eb.ref('standingBookmarks.messageId'))
       )
     )
+}
+
+function newEventOnStandingBookmark(messageId: string) {
+  return standingBookmarks()
+    .where('standingBookmarks.messageId', '=', messageId)
+    .select((eb) => [
+      eb.val(newId()).as('eventId'),
+      'standingBookmarks.messageId',
+    ])
 }
 
 function standingBookmarksIn(guildId: string) {
@@ -553,7 +577,7 @@ const listBookmarkReasons = applySchema(
               inner(
                 'latestReasonAssignments.id',
                 '=',
-                latestReasonAssignmentOf(inner)
+                latestReasonAssignmentOf(inner.ref('messages.id'))
               )
             )
         )
@@ -587,20 +611,25 @@ const setBookmarkReason = applySchema(
 
   if (!message) throw unknownMessageError()
 
-  if (!(await readStandingBookmark(message.id))) {
+  const reason = await requireAssignableReason(reasonId)
+
+  const assignment = await db()
+    .insertInto('bookmarkReasonAssignments')
+    .columns(['id', 'messageId', 'reasonId'])
+    .expression(
+      newEventOnStandingBookmark(message.id).select((eb) =>
+        eb.val(reasonId).as('reasonId')
+      )
+    )
+    .returning('createdAt')
+    .executeTakeFirst()
+
+  if (!assignment) {
     throw new InputError(
       'That message is not bookmarked, so there is nothing to sort',
       ['messageId']
     )
   }
-
-  const reason = await requireAssignableReason(reasonId)
-
-  const assignment = await db()
-    .insertInto('bookmarkReasonAssignments')
-    .values({ id: newId(), messageId: message.id, reasonId })
-    .returning('createdAt')
-    .executeTakeFirstOrThrow()
 
   return {
     bookmark: {
@@ -622,23 +651,18 @@ const setBookmarkNote = applySchema(
 
   if (!message) throw unknownMessageError()
 
-  const bookmarkToNote = standingBookmarks()
-    .where('standingBookmarks.messageId', '=', message.id)
-    .select((eb) => [
-      eb.val(newId()).as('noteEventId'),
-      'standingBookmarks.messageId',
-    ])
+  const newEvent = newEventOnStandingBookmark(message.id)
 
   const event = await (note === null
     ? db()
         .insertInto('bookmarkNoteClearings')
         .columns(['id', 'messageId'])
-        .expression(bookmarkToNote)
+        .expression(newEvent)
         .returning('createdAt')
     : db()
         .insertInto('bookmarkNoteChanges')
         .columns(['id', 'messageId', 'note'])
-        .expression(bookmarkToNote.select((eb) => eb.val(note).as('note')))
+        .expression(newEvent.select((eb) => eb.val(note).as('note')))
         .returning('createdAt')
   ).executeTakeFirst()
 
@@ -751,7 +775,11 @@ const listBookmarks = applySchema(
   const query = standingBookmarksIn(context.owner.guildId)
     .leftJoin('bookmarkReasonAssignments as latestReasonAssignments', (join) =>
       join.on((eb) =>
-        eb('latestReasonAssignments.id', '=', latestReasonAssignmentOf(eb))
+        eb(
+          'latestReasonAssignments.id',
+          '=',
+          latestReasonAssignmentOf(eb.ref('messages.id'))
+        )
       )
     )
     .innerJoin('messageRevisions as latestRevisions', (join) =>
@@ -769,7 +797,9 @@ const listBookmarks = applySchema(
     )
     .leftJoin('bookmarkSnoozes as activeSnoozes', (join) =>
       join
-        .on((eb) => eb('activeSnoozes.id', '=', latestSnoozeOf(eb)))
+        .on((eb) =>
+          eb('activeSnoozes.id', '=', latestSnoozeOf(eb.ref('messages.id')))
+        )
         .on('activeSnoozes.until', '>', nowInstant)
     )
     .innerJoin('bookmarkReasonDetailRevisions as latestReasonDetails', (join) =>
@@ -937,18 +967,23 @@ const snoozeBookmark = applySchema(
 
   if (!message) throw unknownMessageError()
 
-  if (!(await readStandingBookmark(message.id))) {
+  const snooze = await db()
+    .insertInto('bookmarkSnoozes')
+    .columns(['id', 'messageId', 'until'])
+    .expression(
+      newEventOnStandingBookmark(message.id).select((eb) =>
+        eb.val(untilInstant).as('until')
+      )
+    )
+    .returning(['until', 'createdAt'])
+    .executeTakeFirst()
+
+  if (!snooze) {
     throw new InputError(
       'That message is not bookmarked, so there is nothing to snooze',
       ['messageId']
     )
   }
-
-  const snooze = await db()
-    .insertInto('bookmarkSnoozes')
-    .values({ id: newId(), messageId: message.id, until: untilInstant })
-    .returning(['until', 'createdAt'])
-    .executeTakeFirstOrThrow()
 
   return {
     bookmark: {
