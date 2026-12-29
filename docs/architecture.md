@@ -420,6 +420,11 @@ halves of that:
   un-reaction or a clear by Discord. No clearing is written beside the removal, which already
   states the fact, so ingestion knows nothing about notes.
 
+A note is only ever written onto a bookmark that stands at that moment. `setBookmarkNote`
+inserts by selecting from the standing bookmark, and `addBookmarkByLink` looks for one after
+its transaction has made its first write, so a removal arriving from the daemon cannot slip
+in between and leave a note behind for the next bookmark to pick up.
+
 Filing under another reason and snoozing write to tables of their own and leave the note
 alone. Removing a note where there is none appends a clearing that changes nothing. A note
 over 500 characters (`bookmarkNoteLimit`) is refused rather than cut, which keeps

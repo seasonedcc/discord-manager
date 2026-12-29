@@ -156,7 +156,7 @@ describe('setBookmarkNote', () => {
         {
           latestStateTables,
           scanning: ['guilds'],
-          reaches: [...latestBookmarkEventSteps, ...latestNoteEventSteps],
+          reaches: latestBookmarkEventSteps,
         }
       )
     }

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import Database from 'better-sqlite3'
 import {
   InputError,
   fromSuccess,
@@ -25,6 +26,7 @@ import {
 } from '~/business/ingestion.server'
 import { db } from '~/db/db.server'
 import { newId } from '~/framework/db.server'
+import { env } from '~/framework/env.server'
 import {
   createBookmarkedMessage,
   createChannel,
@@ -36,7 +38,7 @@ import {
   ownerContext,
   snowflake,
 } from '~/test/fixtures'
-import { describe, expect, it } from '~/test/prelude'
+import { describe, expect, it, vi } from '~/test/prelude'
 
 async function createReason(
   context: Awaited<ReturnType<typeof ownerContext>>,
@@ -322,6 +324,48 @@ describe('addBookmarkByLink', () => {
       'That bookmark reason is retired, so nothing new can be given it. Pick an active reason, or add one.'
     )
     expect(additions).toHaveLength(0)
+  })
+
+  it('bookmarks the message anew when the daemon removes its bookmark just before the write', async () => {
+    const { context, link, messageId } = await aMessageTheOwnerCanBookmark()
+
+    await db()
+      .insertInto('bookmarkAdditions')
+      .values({ id: newId(), messageId, source: 'reaction' })
+      .execute()
+
+    const daemon = new Database(env().databasePath)
+    const startTransaction = db().transaction.bind(db())
+    const transaction = vi
+      .spyOn(db(), 'transaction')
+      .mockImplementationOnce(() => {
+        daemon
+          .prepare(
+            `insert into bookmark_removals (id, message_id, source) values (?, ?, 'reaction')`
+          )
+          .run(newId(), messageId)
+
+        return startTransaction()
+      })
+
+    try {
+      const { bookmark } = await fromSuccess(addBookmarkByLink)(
+        {
+          messageLink: link,
+          note: 'They need your yes or no by Friday.',
+          reasonId: inboxBookmarkReasonId,
+        },
+        context
+      )
+
+      expect(bookmark.source).toBe('mcp')
+      expect(await noteOnTheList(context, messageId)).toBe(
+        'They need your yes or no by Friday.'
+      )
+    } finally {
+      transaction.mockRestore()
+      daemon.close()
+    }
   })
 
   it('bookmarks again after the bookmark was resolved', async () => {
@@ -1599,10 +1643,10 @@ describe('listBookmarks', () => {
 
   it.each([
     ['a clearing', ['addition', 'note clearing', 'note']],
-    ['a removal', ['removal', 'note', 'addition']],
+    ['a removal', ['removal', 'addition', 'note']],
     [
       'a removal and a clearing',
-      ['removal', 'note clearing', 'note', 'addition'],
+      ['removal', 'addition', 'note clearing', 'note'],
     ],
   ] as const)(
     'reads the note recorded last at the same instant as %s',
@@ -2642,6 +2686,27 @@ describe('setBookmarkReason', () => {
 })
 
 describe('setBookmarkNote', () => {
+  it('leaves no note behind when the bookmark is resolved at the same moment', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const message = await createBookmarkedMessage({ channelId: channel.id })
+    const context = await ownerContext({ guildId: guild.id })
+
+    await Promise.all([
+      fromSuccess(resolveBookmark)({ messageId: message.id }, context),
+      setBookmarkNote(
+        { messageId: message.id, note: 'They need your yes or no by Friday.' },
+        context
+      ),
+    ])
+    await db()
+      .insertInto('bookmarkAdditions')
+      .values({ id: newId(), messageId: message.id, source: 'reaction' })
+      .execute()
+
+    expect(await noteOnTheList(context, message.id)).toBeNull()
+  })
+
   it('gives a 🔖 capture the note it was given', async () => {
     const guild = await createGuild()
     const channel = await createChannel({ guildId: guild.id })

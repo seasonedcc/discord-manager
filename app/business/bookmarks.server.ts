@@ -2,6 +2,7 @@ import { InputError, applySchema } from 'composable-functions'
 import {
   type Expression,
   type ExpressionBuilder,
+  type Kysely,
   type SqlBool,
   sql,
 } from 'kysely'
@@ -274,8 +275,8 @@ function latestAuthorDetailsOf(eb: ExpressionBuilder<DB, 'messages'>) {
     .limit(1)
 }
 
-function standingBookmarks() {
-  return db()
+function standingBookmarks(database: Kysely<DB> = db()) {
+  return database
     .selectFrom('bookmarkAdditions as standingBookmarks')
     .where((eb) =>
       eb(
@@ -417,8 +418,11 @@ function messagesInGuild(guildId: string) {
     .select(['messages.id', 'messages.discordMessageId'])
 }
 
-async function readStandingBookmark(messageId: string) {
-  return await standingBookmarks()
+async function readStandingBookmark(
+  messageId: string,
+  database: Kysely<DB> = db()
+) {
+  return await standingBookmarks(database)
     .select((eb) => [
       'standingBookmarks.source',
       'standingBookmarks.createdAt',
@@ -618,28 +622,35 @@ const setBookmarkNote = applySchema(
 
   if (!message) throw unknownMessageError()
 
-  if (!(await readStandingBookmark(message.id))) {
+  const bookmarkToNote = standingBookmarks()
+    .where('standingBookmarks.messageId', '=', message.id)
+    .select((eb) => [
+      eb.val(newId()).as('noteEventId'),
+      'standingBookmarks.messageId',
+    ])
+
+  const event = await (note === null
+    ? db()
+        .insertInto('bookmarkNoteClearings')
+        .columns(['id', 'messageId'])
+        .expression(bookmarkToNote)
+        .returning('createdAt')
+    : db()
+        .insertInto('bookmarkNoteChanges')
+        .columns(['id', 'messageId', 'note'])
+        .expression(bookmarkToNote.select((eb) => eb.val(note).as('note')))
+        .returning('createdAt')
+  ).executeTakeFirst()
+
+  if (!event) {
     throw new InputError(
       'That message is not bookmarked, so it has no note to change. Bookmark it with bookmarks_add, which takes a note too.',
       ['messageId']
     )
   }
 
-  const event = { id: newId(), messageId: message.id }
-
-  const { createdAt } = await (note === null
-    ? db()
-        .insertInto('bookmarkNoteClearings')
-        .values(event)
-        .returning('createdAt')
-    : db()
-        .insertInto('bookmarkNoteChanges')
-        .values({ ...event, note })
-        .returning('createdAt')
-  ).executeTakeFirstOrThrow()
-
   return {
-    bookmark: { messageId: message.id, note, recordedAt: createdAt },
+    bookmark: { messageId: message.id, note, recordedAt: event.createdAt },
   }
 })
 
@@ -689,32 +700,34 @@ const addBookmarkByLink = applySchema(
 
   const reason = await requireAssignableReason(reasonId)
 
-  const standingBookmark = await readStandingBookmark(message.id)
-
   const bookmark = await db()
     .transaction()
     .execute(async (trx) => {
-      const record =
-        standingBookmark ??
-        (await trx
-          .insertInto('bookmarkAdditions')
-          .values({ id: newId(), messageId: message.id, source: 'mcp' })
-          .returning(['source', 'createdAt'])
-          .executeTakeFirstOrThrow())
-
       await trx
         .insertInto('bookmarkReasonAssignments')
         .values({ id: newId(), messageId: message.id, reasonId })
         .execute()
 
-      if (note !== undefined) {
-        await trx
-          .insertInto('bookmarkNoteChanges')
-          .values({ id: newId(), messageId: message.id, note })
-          .execute()
-      }
+      const standing =
+        (await readStandingBookmark(message.id, trx)) ??
+        (await trx
+          .insertInto('bookmarkAdditions')
+          .values({ id: newId(), messageId: message.id, source: 'mcp' })
+          .returning((eb) => [
+            'source',
+            'createdAt',
+            eb.val<string | null>(null).as('note'),
+          ])
+          .executeTakeFirstOrThrow())
 
-      return record
+      if (note === undefined) return standing
+
+      await trx
+        .insertInto('bookmarkNoteChanges')
+        .values({ id: newId(), messageId: message.id, note })
+        .execute()
+
+      return { ...standing, note }
     })
 
   return {
@@ -724,7 +737,7 @@ const addBookmarkByLink = applySchema(
       bookmarkedAt: bookmark.createdAt,
       reasonId,
       reasonName: reason.name,
-      note: note ?? standingBookmark?.note ?? null,
+      note: bookmark.note,
     },
   }
 })
