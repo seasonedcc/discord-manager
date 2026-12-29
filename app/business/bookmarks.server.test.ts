@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import Database from 'better-sqlite3'
 import {
   InputError,
   fromSuccess,
@@ -14,11 +15,18 @@ import {
   listBookmarks,
   resolveBookmark,
   retireBookmarkReason,
+  setBookmarkNote,
   setBookmarkReason,
   snoozeBookmark,
 } from '~/business/bookmarks.server'
+import {
+  recordOwnerBookmarkReaction,
+  recordOwnerBookmarkReactionClearing,
+  recordOwnerBookmarkReactionRemoval,
+} from '~/business/ingestion.server'
 import { db } from '~/db/db.server'
 import { newId } from '~/framework/db.server'
+import { env } from '~/framework/env.server'
 import {
   createBookmarkedMessage,
   createChannel,
@@ -30,7 +38,7 @@ import {
   ownerContext,
   snowflake,
 } from '~/test/fixtures'
-import { describe, expect, it } from '~/test/prelude'
+import { describe, expect, it, vi } from '~/test/prelude'
 
 async function createReason(
   context: Awaited<ReturnType<typeof ownerContext>>,
@@ -49,20 +57,28 @@ async function createReason(
 
 async function recordBookmarkEventsAtOneInstant(
   messageId: string,
-  events: ('addition' | 'removal')[]
+  events: ('addition' | 'note' | 'note clearing' | 'removal')[]
 ) {
+  const createdAt = '2099-03-01T00:00:00.000Z'
+
   for (const event of events) {
-    await db()
-      .insertInto(
-        event === 'addition' ? 'bookmarkAdditions' : 'bookmarkRemovals'
-      )
-      .values({
-        id: newId(),
-        messageId,
-        source: 'mcp',
-        createdAt: '2099-03-01T00:00:00.000Z',
-      })
-      .execute()
+    const values = { id: newId(), messageId, createdAt }
+
+    if (event === 'note') {
+      await db()
+        .insertInto('bookmarkNoteChanges')
+        .values({ ...values, note: 'They need your yes or no by Friday.' })
+        .execute()
+    } else if (event === 'note clearing') {
+      await db().insertInto('bookmarkNoteClearings').values(values).execute()
+    } else {
+      await db()
+        .insertInto(
+          event === 'addition' ? 'bookmarkAdditions' : 'bookmarkRemovals'
+        )
+        .values({ ...values, source: 'mcp' })
+        .execute()
+    }
   }
 }
 
@@ -76,6 +92,71 @@ function messageLink({
   discordMessageId: string
 }) {
   return `https://discord.com/channels/${discordGuildId}/${discordChannelId}/${discordMessageId}`
+}
+
+async function aMessageTheOwnerCanBookmark() {
+  const guild = await createGuild()
+  const channel = await createChannel({ guildId: guild.id })
+  const message = await createMessage({ channelId: channel.id })
+  const context = await ownerContext({ guildId: guild.id })
+
+  return {
+    context,
+    messageId: message.id,
+    link: messageLink({
+      discordGuildId: guild.discordGuildId,
+      discordChannelId: channel.discordChannelId,
+      discordMessageId: message.discordMessageId,
+    }),
+    ownerReaction: {
+      discordMessageId: message.discordMessageId,
+      emoji: { name: '🔖' },
+      reactorDiscordUserId: context.owner.discordUserId,
+    },
+  }
+}
+
+function requireRecorded(
+  result: Awaited<ReturnType<typeof recordOwnerBookmarkReactionClearing>>
+) {
+  if (!result.success || result.data.outcome !== 'recorded') {
+    throw new Error('the reaction event was not recorded')
+  }
+}
+
+async function noteOnTheList(
+  context: Awaited<ReturnType<typeof ownerContext>>,
+  messageId: string
+) {
+  const { bookmarks } = await fromSuccess(listBookmarks)(
+    { includeSnoozed: true },
+    context
+  )
+  const bookmark = bookmarks.find((listed) => listed.messageId === messageId)
+
+  if (!bookmark) throw new Error('the bookmark is not on the list')
+
+  return bookmark.note
+}
+
+async function noteEventsOf(messageId: string) {
+  const changes = await db()
+    .selectFrom('bookmarkNoteChanges')
+    .select('note')
+    .where('messageId', '=', messageId)
+    .orderBy('createdAt', 'asc')
+    .orderBy('id', 'asc')
+    .execute()
+  const clearings = await db()
+    .selectFrom('bookmarkNoteClearings')
+    .select('id')
+    .where('messageId', '=', messageId)
+    .execute()
+
+  return {
+    notes: changes.map(({ note }) => note),
+    clearingCount: clearings.length,
+  }
 }
 
 describe('addBookmarkByLink', () => {
@@ -245,6 +326,48 @@ describe('addBookmarkByLink', () => {
     expect(additions).toHaveLength(0)
   })
 
+  it('bookmarks the message anew when the daemon removes its bookmark just before the write', async () => {
+    const { context, link, messageId } = await aMessageTheOwnerCanBookmark()
+
+    await db()
+      .insertInto('bookmarkAdditions')
+      .values({ id: newId(), messageId, source: 'reaction' })
+      .execute()
+
+    const daemon = new Database(env().databasePath)
+    const startTransaction = db().transaction.bind(db())
+    const transaction = vi
+      .spyOn(db(), 'transaction')
+      .mockImplementationOnce(() => {
+        daemon
+          .prepare(
+            `insert into bookmark_removals (id, message_id, source) values (?, ?, 'reaction')`
+          )
+          .run(newId(), messageId)
+
+        return startTransaction()
+      })
+
+    try {
+      const { bookmark } = await fromSuccess(addBookmarkByLink)(
+        {
+          messageLink: link,
+          note: 'They need your yes or no by Friday.',
+          reasonId: inboxBookmarkReasonId,
+        },
+        context
+      )
+
+      expect(bookmark.source).toBe('mcp')
+      expect(await noteOnTheList(context, messageId)).toBe(
+        'They need your yes or no by Friday.'
+      )
+    } finally {
+      transaction.mockRestore()
+      daemon.close()
+    }
+  })
+
   it('bookmarks again after the bookmark was resolved', async () => {
     const guild = await createGuild()
     const channel = await createChannel({ guildId: guild.id })
@@ -283,6 +406,196 @@ describe('addBookmarkByLink', () => {
 
     expect(bookmark.source).toBe('mcp')
     expect(additions).toHaveLength(2)
+  })
+
+  it('records the note it was given alongside the addition', async () => {
+    const { context, link, messageId } = await aMessageTheOwnerCanBookmark()
+
+    const { bookmark } = await fromSuccess(addBookmarkByLink)(
+      {
+        messageLink: link,
+        reasonId: inboxBookmarkReasonId,
+        note: '  They need your yes or no on moving the launch date.\n',
+      },
+      context
+    )
+
+    expect(bookmark.note).toBe(
+      'They need your yes or no on moving the launch date.'
+    )
+    expect(await noteOnTheList(context, messageId)).toBe(bookmark.note)
+    expect(await noteEventsOf(messageId)).toEqual({
+      notes: [bookmark.note],
+      clearingCount: 0,
+    })
+  })
+
+  it('answers with no note when it was given none', async () => {
+    const { context, link, messageId } = await aMessageTheOwnerCanBookmark()
+
+    const { bookmark } = await fromSuccess(addBookmarkByLink)(
+      { messageLink: link, reasonId: inboxBookmarkReasonId },
+      context
+    )
+
+    expect(bookmark.note).toBeNull()
+    expect(await noteOnTheList(context, messageId)).toBeNull()
+  })
+
+  it('replaces the note of an already bookmarked message with the one it was given', async () => {
+    const { context, link, messageId } = await aMessageTheOwnerCanBookmark()
+    const reason = await createReason(context)
+
+    await fromSuccess(addBookmarkByLink)(
+      {
+        messageLink: link,
+        reasonId: inboxBookmarkReasonId,
+        note: 'They need your yes or no on moving the launch date.',
+      },
+      context
+    )
+
+    const { bookmark } = await fromSuccess(addBookmarkByLink)(
+      {
+        messageLink: link,
+        reasonId: reason.reasonId,
+        note: 'They agreed on the date, only your OK is missing.',
+      },
+      context
+    )
+
+    expect(bookmark.note).toBe(
+      'They agreed on the date, only your OK is missing.'
+    )
+    expect(bookmark.reasonId).toBe(reason.reasonId)
+    expect(await noteOnTheList(context, messageId)).toBe(bookmark.note)
+    expect(await noteEventsOf(messageId)).toEqual({
+      notes: [
+        'They need your yes or no on moving the launch date.',
+        'They agreed on the date, only your OK is missing.',
+      ],
+      clearingCount: 0,
+    })
+  })
+
+  it('keeps the note of an already bookmarked message when it was given none', async () => {
+    const { context, link, messageId } = await aMessageTheOwnerCanBookmark()
+    const reason = await createReason(context)
+
+    await fromSuccess(addBookmarkByLink)(
+      {
+        messageLink: link,
+        reasonId: inboxBookmarkReasonId,
+        note: 'They need your yes or no on moving the launch date.',
+      },
+      context
+    )
+
+    const { bookmark } = await fromSuccess(addBookmarkByLink)(
+      { messageLink: link, reasonId: reason.reasonId },
+      context
+    )
+
+    expect(bookmark.note).toBe(
+      'They need your yes or no on moving the launch date.'
+    )
+    expect(await noteOnTheList(context, messageId)).toBe(bookmark.note)
+  })
+
+  it('starts without the note of a bookmark that was resolved', async () => {
+    const { context, link, messageId } = await aMessageTheOwnerCanBookmark()
+
+    await fromSuccess(addBookmarkByLink)(
+      {
+        messageLink: link,
+        reasonId: inboxBookmarkReasonId,
+        note: 'They need your yes or no on moving the launch date.',
+      },
+      context
+    )
+    await fromSuccess(resolveBookmark)({ messageId }, context)
+
+    const { bookmark } = await fromSuccess(addBookmarkByLink)(
+      { messageLink: link, reasonId: inboxBookmarkReasonId },
+      context
+    )
+
+    expect(bookmark.note).toBeNull()
+    expect(await noteOnTheList(context, messageId)).toBeNull()
+  })
+
+  it('carries the note it was given when it bookmarks a resolved message again', async () => {
+    const { context, link, messageId } = await aMessageTheOwnerCanBookmark()
+
+    await fromSuccess(addBookmarkByLink)(
+      {
+        messageLink: link,
+        reasonId: inboxBookmarkReasonId,
+        note: 'They need your yes or no on moving the launch date.',
+      },
+      context
+    )
+    await fromSuccess(resolveBookmark)({ messageId }, context)
+
+    const { bookmark } = await fromSuccess(addBookmarkByLink)(
+      {
+        messageLink: link,
+        reasonId: inboxBookmarkReasonId,
+        note: 'The date slipped again, and they want a new one from you.',
+      },
+      context
+    )
+
+    expect(bookmark.note).toBe(
+      'The date slipped again, and they want a new one from you.'
+    )
+    expect(await noteOnTheList(context, messageId)).toBe(bookmark.note)
+  })
+
+  it('takes a note of 500 characters', async () => {
+    const { context, link } = await aMessageTheOwnerCanBookmark()
+    const note = 'n'.repeat(500)
+
+    const { bookmark } = await fromSuccess(addBookmarkByLink)(
+      { messageLink: link, reasonId: inboxBookmarkReasonId, note },
+      context
+    )
+
+    expect(bookmark.note).toBe(note)
+  })
+
+  it.each([
+    ['a note of 501 characters', 'n'.repeat(501)],
+    ['an empty note', ''],
+    ['a blank note', ' \n '],
+    ['a null note', null],
+  ])('refuses %s without bookmarking the message', async (_refused, note) => {
+    const { context, link, messageId } = await aMessageTheOwnerCanBookmark()
+
+    const result = await addBookmarkByLink(
+      { messageLink: link, reasonId: inboxBookmarkReasonId, note },
+      context
+    )
+
+    const additions = await db()
+      .selectFrom('bookmarkAdditions')
+      .selectAll()
+      .where('messageId', '=', messageId)
+      .execute()
+
+    expect(result.success).toBe(false)
+    if (result.success) throw new Error('expected a failure')
+    expect(result.errors).toEqual([
+      new InputError(
+        'Write the note in up to 500 characters, or leave it out. To remove the note a bookmark already has, pass null to bookmarks_set_note',
+        ['note']
+      ),
+    ])
+    expect(additions).toHaveLength(0)
+    expect(await noteEventsOf(messageId)).toEqual({
+      notes: [],
+      clearingCount: 0,
+    })
   })
 
   it('bookmarks a link copied from the canary client', async () => {
@@ -717,6 +1030,7 @@ describe('listBookmarks', () => {
         source: 'reaction',
         reasonId: inboxBookmarkReasonId,
         reasonName: 'Inbox',
+        note: null,
         snoozedUntil: null,
         attachments: [],
         embeds: [],
@@ -1202,6 +1516,164 @@ describe('listBookmarks', () => {
     expect(bookmarks.map(({ messageId }) => messageId)).toEqual([message.id])
     expect(bookmarks[0].snoozedUntil).toBe(null)
   })
+
+  it('reads each bookmark its own note, and none on a capture nobody wrote one for', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const context = await ownerContext({ guildId: guild.id })
+    const noted = await createBookmarkedMessage({ channelId: channel.id })
+    const alsoNoted = await createBookmarkedMessage({ channelId: channel.id })
+    const captured = await createBookmarkedMessage({ channelId: channel.id })
+
+    await fromSuccess(setBookmarkNote)(
+      { messageId: noted.id, note: 'They need your yes or no by Friday.' },
+      context
+    )
+    await fromSuccess(setBookmarkNote)(
+      { messageId: alsoNoted.id, note: 'The invoice is waiting on your OK.' },
+      context
+    )
+
+    const { bookmarks } = await fromSuccess(listBookmarks)({}, context)
+
+    expect(
+      Object.fromEntries(
+        bookmarks.map(({ messageId, note }) => [messageId, note])
+      )
+    ).toEqual({
+      [noted.id]: 'They need your yes or no by Friday.',
+      [alsoNoted.id]: 'The invoice is waiting on your OK.',
+      [captured.id]: null,
+    })
+  })
+
+  it('keeps the note when the owner reacts with 🔖 to a message already bookmarked', async () => {
+    const { context, link, messageId, ownerReaction } =
+      await aMessageTheOwnerCanBookmark()
+
+    await fromSuccess(addBookmarkByLink)(
+      {
+        messageLink: link,
+        reasonId: inboxBookmarkReasonId,
+        note: 'They need your yes or no by Friday.',
+      },
+      context
+    )
+    requireRecorded(await recordOwnerBookmarkReaction(ownerReaction, context))
+
+    expect(await noteOnTheList(context, messageId)).toBe(
+      'They need your yes or no by Friday.'
+    )
+  })
+
+  it('ends the note once the owner takes the 🔖 back, even when they react again', async () => {
+    const { context, messageId, ownerReaction } =
+      await aMessageTheOwnerCanBookmark()
+
+    requireRecorded(await recordOwnerBookmarkReaction(ownerReaction, context))
+    await fromSuccess(setBookmarkNote)(
+      { messageId, note: 'They need your yes or no by Friday.' },
+      context
+    )
+    requireRecorded(
+      await recordOwnerBookmarkReactionRemoval(ownerReaction, context)
+    )
+    requireRecorded(await recordOwnerBookmarkReaction(ownerReaction, context))
+
+    expect(await noteOnTheList(context, messageId)).toBeNull()
+  })
+
+  it('ends the note once Discord clears the 🔖 off the message, even when the owner reacts again', async () => {
+    const { context, messageId, ownerReaction } =
+      await aMessageTheOwnerCanBookmark()
+
+    await createMessageReaction({
+      messageId,
+      emoji: '🔖',
+      reactorDiscordUserId: context.owner.discordUserId,
+    })
+    requireRecorded(await recordOwnerBookmarkReaction(ownerReaction, context))
+    await fromSuccess(setBookmarkNote)(
+      { messageId, note: 'They need your yes or no by Friday.' },
+      context
+    )
+    requireRecorded(
+      await recordOwnerBookmarkReactionClearing(
+        { discordMessageId: ownerReaction.discordMessageId },
+        context
+      )
+    )
+    requireRecorded(await recordOwnerBookmarkReaction(ownerReaction, context))
+
+    expect(await noteOnTheList(context, messageId)).toBeNull()
+  })
+
+  it('keeps the note through a new reason and a snooze', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const message = await createBookmarkedMessage({ channelId: channel.id })
+    const context = await ownerContext({ guildId: guild.id })
+    const reason = await createReason(context)
+
+    await fromSuccess(setBookmarkNote)(
+      { messageId: message.id, note: 'They need your yes or no by Friday.' },
+      context
+    )
+    await fromSuccess(setBookmarkReason)(
+      { messageId: message.id, reasonId: reason.reasonId },
+      context
+    )
+    await fromSuccess(snoozeBookmark)(
+      { messageId: message.id, until: '2999-01-01T00:00:00.000Z' },
+      context
+    )
+
+    const { bookmarks } = await fromSuccess(listBookmarks)(
+      { includeSnoozed: true },
+      context
+    )
+
+    expect(bookmarks).toHaveLength(1)
+    expect(bookmarks[0]).toMatchObject({
+      note: 'They need your yes or no by Friday.',
+      reasonId: reason.reasonId,
+      snoozedUntil: '2999-01-01T00:00:00.000Z',
+    })
+  })
+
+  it.each([
+    ['a clearing', ['addition', 'note clearing', 'note']],
+    ['a removal', ['removal', 'addition', 'note']],
+    [
+      'a removal and a clearing',
+      ['removal', 'addition', 'note clearing', 'note'],
+    ],
+  ] as const)(
+    'reads the note recorded last at the same instant as %s',
+    async (_earlier, events) => {
+      const { context, messageId } = await aMessageTheOwnerCanBookmark()
+
+      await recordBookmarkEventsAtOneInstant(messageId, [...events])
+
+      expect(await noteOnTheList(context, messageId)).toBe(
+        'They need your yes or no by Friday.'
+      )
+    }
+  )
+
+  it.each([
+    ['a clearing', ['addition', 'note', 'note clearing']],
+    ['a removal', ['note', 'removal', 'addition']],
+  ] as const)(
+    'reads no note when %s was recorded last at the same instant',
+    async (_later, events) => {
+      const { context, messageId } = await aMessageTheOwnerCanBookmark()
+
+      await recordBookmarkEventsAtOneInstant(messageId, [...events])
+
+      expect(await noteOnTheList(context, messageId)).toBeNull()
+    }
+  )
 
   it('hides a snoozed bookmark until it is asked for', async () => {
     const guild = await createGuild()
@@ -2210,5 +2682,292 @@ describe('setBookmarkReason', () => {
     expect(result.errors[0].message).toBe(
       'No message with that id has been ingested. List your bookmarks or catch up to pick one.'
     )
+  })
+})
+
+describe('setBookmarkNote', () => {
+  it('leaves no note behind when the bookmark is resolved at the same moment', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const message = await createBookmarkedMessage({ channelId: channel.id })
+    const context = await ownerContext({ guildId: guild.id })
+
+    await Promise.all([
+      fromSuccess(resolveBookmark)({ messageId: message.id }, context),
+      setBookmarkNote(
+        { messageId: message.id, note: 'They need your yes or no by Friday.' },
+        context
+      ),
+    ])
+    await db()
+      .insertInto('bookmarkAdditions')
+      .values({ id: newId(), messageId: message.id, source: 'reaction' })
+      .execute()
+
+    expect(await noteOnTheList(context, message.id)).toBeNull()
+  })
+
+  it('gives a 🔖 capture the note it was given', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const message = await createBookmarkedMessage({
+      channelId: channel.id,
+      source: 'reaction',
+    })
+    const context = await ownerContext({ guildId: guild.id })
+
+    const { bookmark } = await fromSuccess(setBookmarkNote)(
+      {
+        messageId: message.id,
+        note: '  They need your yes or no on moving the launch date.\n',
+      },
+      context
+    )
+
+    expect(bookmark.messageId).toBe(message.id)
+    expect(bookmark.note).toBe(
+      'They need your yes or no on moving the launch date.'
+    )
+    expect(await noteOnTheList(context, message.id)).toBe(bookmark.note)
+  })
+
+  it('replaces the note and keeps the earlier one as history', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const message = await createBookmarkedMessage({ channelId: channel.id })
+    const context = await ownerContext({ guildId: guild.id })
+
+    await fromSuccess(setBookmarkNote)(
+      {
+        messageId: message.id,
+        note: 'They need your yes or no on moving the launch date.',
+      },
+      context
+    )
+
+    const { bookmark } = await fromSuccess(setBookmarkNote)(
+      {
+        messageId: message.id,
+        note: 'They agreed on the date, only your OK is missing.',
+      },
+      context
+    )
+
+    expect(bookmark.note).toBe(
+      'They agreed on the date, only your OK is missing.'
+    )
+    expect(await noteOnTheList(context, message.id)).toBe(bookmark.note)
+    expect(await noteEventsOf(message.id)).toEqual({
+      notes: [
+        'They need your yes or no on moving the launch date.',
+        'They agreed on the date, only your OK is missing.',
+      ],
+      clearingCount: 0,
+    })
+  })
+
+  it('removes the note when given null, and takes a new one afterwards', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const message = await createBookmarkedMessage({ channelId: channel.id })
+    const context = await ownerContext({ guildId: guild.id })
+
+    await fromSuccess(setBookmarkNote)(
+      { messageId: message.id, note: 'They need your yes or no by Friday.' },
+      context
+    )
+
+    const { bookmark: cleared } = await fromSuccess(setBookmarkNote)(
+      { messageId: message.id, note: null },
+      context
+    )
+
+    expect(cleared.note).toBeNull()
+    expect(await noteOnTheList(context, message.id)).toBeNull()
+
+    await fromSuccess(setBookmarkNote)(
+      { messageId: message.id, note: 'The invoice is waiting on your OK.' },
+      context
+    )
+
+    expect(await noteOnTheList(context, message.id)).toBe(
+      'The invoice is waiting on your OK.'
+    )
+  })
+
+  it('answers with no note when there was none to remove', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const message = await createBookmarkedMessage({ channelId: channel.id })
+    const context = await ownerContext({ guildId: guild.id })
+
+    const { bookmark } = await fromSuccess(setBookmarkNote)(
+      { messageId: message.id, note: null },
+      context
+    )
+
+    expect(bookmark.messageId).toBe(message.id)
+    expect(bookmark.note).toBeNull()
+    expect(await noteOnTheList(context, message.id)).toBeNull()
+  })
+
+  it('takes a note of 500 characters', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const message = await createBookmarkedMessage({ channelId: channel.id })
+    const note = 'n'.repeat(500)
+
+    const { bookmark } = await fromSuccess(setBookmarkNote)(
+      { messageId: message.id, note },
+      await ownerContext({ guildId: guild.id })
+    )
+
+    expect(bookmark.note).toBe(note)
+  })
+
+  it.each([
+    ['a note of 501 characters', 'n'.repeat(501)],
+    ['an empty note', ''],
+    ['a blank note', ' \n '],
+    ['a call that leaves the note out', undefined],
+  ])('refuses %s and keeps the note there was', async (_refused, note) => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const message = await createBookmarkedMessage({ channelId: channel.id })
+    const context = await ownerContext({ guildId: guild.id })
+
+    await fromSuccess(setBookmarkNote)(
+      { messageId: message.id, note: 'They need your yes or no by Friday.' },
+      context
+    )
+
+    const result = await setBookmarkNote(
+      { messageId: message.id, note },
+      context
+    )
+
+    expect(result.success).toBe(false)
+    if (result.success) throw new Error('expected a failure')
+    expect(result.errors).toEqual([
+      new InputError(
+        'Write the note in up to 500 characters, or pass null to remove it',
+        ['note']
+      ),
+    ])
+    expect(await noteEventsOf(message.id)).toEqual({
+      notes: ['They need your yes or no by Friday.'],
+      clearingCount: 0,
+    })
+  })
+
+  it.each([
+    ['write', 'They need your yes or no by Friday.'],
+    ['remove', null],
+  ])(
+    'refuses to %s a note on a message that is not bookmarked',
+    async (_change, note) => {
+      const { context, messageId } = await aMessageTheOwnerCanBookmark()
+
+      const result = await setBookmarkNote({ messageId, note }, context)
+
+      expect(result.success).toBe(false)
+      if (result.success) throw new Error('expected a failure')
+      expect(isInputError(result.errors[0])).toBe(true)
+      expect(result.errors[0].message).toBe(
+        'That message is not bookmarked, so it has no note to change. Bookmark it with bookmarks_add, which takes a note too.'
+      )
+      expect(await noteEventsOf(messageId)).toEqual({
+        notes: [],
+        clearingCount: 0,
+      })
+    }
+  )
+
+  it('fails when the bookmark was already resolved', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const message = await createBookmarkedMessage({
+      channelId: channel.id,
+      bookmarkedAt: '2020-01-01T00:00:00.000Z',
+    })
+    const context = await ownerContext({ guildId: guild.id })
+
+    await fromSuccess(resolveBookmark)({ messageId: message.id }, context)
+
+    const result = await setBookmarkNote(
+      { messageId: message.id, note: 'They need your yes or no by Friday.' },
+      context
+    )
+
+    expect(result.success).toBe(false)
+    if (result.success) throw new Error('expected a failure')
+    expect(isInputError(result.errors[0])).toBe(true)
+    expect(result.errors[0].message).toBe(
+      'That message is not bookmarked, so it has no note to change. Bookmark it with bookmarks_add, which takes a note too.'
+    )
+    expect(await noteEventsOf(message.id)).toEqual({
+      notes: [],
+      clearingCount: 0,
+    })
+  })
+
+  it('fails when no message carries that id', async () => {
+    const guild = await createGuild()
+    const messageId = newId()
+
+    const result = await setBookmarkNote(
+      { messageId, note: 'They need your yes or no by Friday.' },
+      await ownerContext({ guildId: guild.id })
+    )
+
+    expect(result.success).toBe(false)
+    if (result.success) throw new Error('expected a failure')
+    expect(isInputError(result.errors[0])).toBe(true)
+    expect(result.errors[0].message).toBe(
+      'No message with that id has been ingested. List your bookmarks or catch up to pick one.'
+    )
+  })
+
+  it('fails when the message belongs to another Discord server', async () => {
+    const guild = await createGuild()
+    const otherGuild = await createGuild()
+    const channel = await createChannel({ guildId: otherGuild.id })
+    const message = await createBookmarkedMessage({ channelId: channel.id })
+
+    const result = await setBookmarkNote(
+      { messageId: message.id, note: 'They need your yes or no by Friday.' },
+      await ownerContext({ guildId: guild.id })
+    )
+
+    expect(result.success).toBe(false)
+    if (result.success) throw new Error('expected a failure')
+    expect(isInputError(result.errors[0])).toBe(true)
+    expect(result.errors[0].message).toBe(
+      'No message with that id has been ingested. List your bookmarks or catch up to pick one.'
+    )
+    expect(await noteEventsOf(message.id)).toEqual({
+      notes: [],
+      clearingCount: 0,
+    })
+  })
+
+  it('refuses a context that cannot manage bookmarks', async () => {
+    const guild = await createGuild()
+    const channel = await createChannel({ guildId: guild.id })
+    const message = await createBookmarkedMessage({ channelId: channel.id })
+    const context = await ownerContext({ guildId: guild.id })
+
+    const result = await setBookmarkNote(
+      { messageId: message.id, note: 'They need your yes or no by Friday.' },
+      { ...context, canManageBookmarks: false }
+    )
+
+    expect(result.success).toBe(false)
+    if (result.success) throw new Error('expected a failure')
+    expect(isContextError(result.errors[0])).toBe(true)
+    expect(await noteEventsOf(message.id)).toEqual({
+      notes: [],
+      clearingCount: 0,
+    })
   })
 })

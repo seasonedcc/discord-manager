@@ -18,7 +18,7 @@ describe('listTools', () => {
     expect(undescribed).toEqual([])
   })
 
-  it('marks as read-only every tool but the nine that change something', () => {
+  it('marks as read-only every tool but the ten that change something', () => {
     const changing = listTools()
       .filter(({ annotations }) => annotations?.readOnlyHint !== true)
       .map(({ annotations, name }) => [name, annotations?.readOnlyHint])
@@ -29,6 +29,7 @@ describe('listTools', () => {
       bookmark_reasons_retire: false,
       bookmarks_add: false,
       bookmarks_resolve: false,
+      bookmarks_set_note: false,
       bookmarks_set_reason: false,
       bookmarks_snooze: false,
       messages_send: false,

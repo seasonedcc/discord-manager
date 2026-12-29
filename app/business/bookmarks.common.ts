@@ -4,6 +4,8 @@ const bookmarkListLimit = 100
 
 const bookmarkListMaximumLimit = 500
 
+const bookmarkNoteLimit = 500
+
 const inboxBookmarkReasonId = '019fb556-c241-7001-b011-99f205b9fa06'
 
 const isoInstantMessage =
@@ -22,6 +24,10 @@ const includeSnoozedMessage =
 
 const messageLinkMessage =
   'Paste the link Discord copies with Copy Message Link, such as https://discord.com/channels/<server>/<channel>/<message>'
+
+const noteMessage = `Write the note in up to ${bookmarkNoteLimit} characters, or pass null to remove it`
+
+const optionalNoteMessage = `Write the note in up to ${bookmarkNoteLimit} characters, or leave it out. To remove the note a bookmark already has, pass null to bookmarks_set_note`
 
 const reasonDescriptionMessage =
   'Describe when this reason applies, in a sentence — it is what an assistant reads to sort a bookmark'
@@ -45,7 +51,16 @@ const addBookmarkByLinkSchema = z.object({
     .string({ error: reasonIdMessage })
     .min(1, reasonIdMessage)
     .describe(
-      'Why this message is being bookmarked. Call bookmark_reasons_list first and pick the `reasonId` that matches the intent — Inbox when there is no intent to record yet.'
+      'The reason to file this bookmark under, which groups it with others of its kind — what is particular to this one goes in `note`. Call bookmark_reasons_list first and pick the `reasonId` whose description fits, or Inbox to leave it for sorting later.'
+    ),
+  note: z
+    .string({ error: optionalNoteMessage })
+    .trim()
+    .min(1, optionalNoteMessage)
+    .max(bookmarkNoteLimit, optionalNoteMessage)
+    .optional()
+    .describe(
+      `Why this message was saved and what it needs from the owner, clear to someone who has not read the thread — such as "They need your yes or no on moving the launch date. Asked further up in the thread, nobody has answered." Up to ${bookmarkNoteLimit} characters. On a message already bookmarked it replaces the note there; left out, that note stays.`
     ),
 })
 
@@ -112,6 +127,24 @@ const setBookmarkReasonSchema = z.object({
     ),
 })
 
+const setBookmarkNoteSchema = z.object({
+  messageId: z
+    .string({ error: bookmarkedMessageIdMessage })
+    .min(1, bookmarkedMessageIdMessage)
+    .describe(
+      'The `messageId` from bookmarks_list — not the Discord message snowflake.'
+    ),
+  note: z
+    .string({ error: noteMessage })
+    .trim()
+    .min(1, noteMessage)
+    .max(bookmarkNoteLimit, noteMessage)
+    .nullable()
+    .describe(
+      `What the note says from now on: why the message was saved and what it needs from the owner, clear to someone who has not read the thread. Up to ${bookmarkNoteLimit} characters. It replaces the whole note, so carry over what still holds. Null removes it.`
+    ),
+})
+
 const listBookmarkReasonsSchema = z.object({})
 
 const addBookmarkReasonSchema = z.object({
@@ -168,6 +201,7 @@ export {
   listBookmarksSchema,
   resolveBookmarkSchema,
   retireBookmarkReasonSchema,
+  setBookmarkNoteSchema,
   setBookmarkReasonSchema,
   snoozeBookmarkSchema,
 }

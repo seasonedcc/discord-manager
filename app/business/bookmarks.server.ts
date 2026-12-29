@@ -2,6 +2,7 @@ import { InputError, applySchema } from 'composable-functions'
 import {
   type Expression,
   type ExpressionBuilder,
+  type Kysely,
   type SqlBool,
   sql,
 } from 'kysely'
@@ -16,6 +17,7 @@ import {
   listBookmarksSchema,
   resolveBookmarkSchema,
   retireBookmarkReasonSchema,
+  setBookmarkNoteSchema,
   setBookmarkReasonSchema,
   snoozeBookmarkSchema,
 } from '~/business/bookmarks.common'
@@ -171,6 +173,47 @@ function latestBookmarkEventOf(messageId: Expression<string>) {
     .select('latestBookmarkEvents.id')
 }
 
+function standingNoteOf(messageId: Expression<string>) {
+  const latestNoteEvents = db()
+    .selectFrom('bookmarkNoteChanges')
+    .select((change) => [
+      change
+        .ref('bookmarkNoteChanges.note')
+        .$castTo<string | null>()
+        .as('note'),
+      'bookmarkNoteChanges.createdAt',
+      'bookmarkNoteChanges.id',
+    ])
+    .where('bookmarkNoteChanges.messageId', '=', messageId)
+    .unionAll(
+      db()
+        .selectFrom('bookmarkNoteClearings')
+        .select([
+          sql<string | null>`null`.as('note'),
+          'bookmarkNoteClearings.createdAt',
+          'bookmarkNoteClearings.id',
+        ])
+        .where('bookmarkNoteClearings.messageId', '=', messageId)
+    )
+    .unionAll(
+      db()
+        .selectFrom('bookmarkRemovals')
+        .select([
+          sql<string | null>`null`.as('note'),
+          'bookmarkRemovals.createdAt',
+          'bookmarkRemovals.id',
+        ])
+        .where('bookmarkRemovals.messageId', '=', messageId)
+    )
+    .orderBy('createdAt', 'desc')
+    .orderBy('id', 'desc')
+    .limit(1)
+
+  return db()
+    .selectFrom(latestNoteEvents.as('latestNoteEvents'))
+    .select('latestNoteEvents.note')
+}
+
 function latestReasonDetailsOf(reasonId: Expression<string>) {
   return db()
     .selectFrom('bookmarkReasonDetailRevisions')
@@ -232,8 +275,8 @@ function latestAuthorDetailsOf(eb: ExpressionBuilder<DB, 'messages'>) {
     .limit(1)
 }
 
-function standingBookmarks() {
-  return db()
+function standingBookmarks(database: Kysely<DB> = db()) {
+  return database
     .selectFrom('bookmarkAdditions as standingBookmarks')
     .where((eb) =>
       eb(
@@ -375,9 +418,16 @@ function messagesInGuild(guildId: string) {
     .select(['messages.id', 'messages.discordMessageId'])
 }
 
-async function readStandingBookmark(messageId: string) {
-  return await standingBookmarks()
-    .select(['standingBookmarks.source', 'standingBookmarks.createdAt'])
+async function readStandingBookmark(
+  messageId: string,
+  database: Kysely<DB> = db()
+) {
+  return await standingBookmarks(database)
+    .select((eb) => [
+      'standingBookmarks.source',
+      'standingBookmarks.createdAt',
+      standingNoteOf(eb.ref('standingBookmarks.messageId')).as('note'),
+    ])
     .where('standingBookmarks.messageId', '=', messageId)
     .executeTakeFirst()
 }
@@ -562,10 +612,52 @@ const setBookmarkReason = applySchema(
   }
 })
 
+const setBookmarkNote = applySchema(
+  setBookmarkNoteSchema,
+  bookmarksContextSchema
+)(async ({ messageId, note }, context) => {
+  const message = await messagesInGuild(context.owner.guildId)
+    .where('messages.id', '=', messageId)
+    .executeTakeFirst()
+
+  if (!message) throw unknownMessageError()
+
+  const bookmarkToNote = standingBookmarks()
+    .where('standingBookmarks.messageId', '=', message.id)
+    .select((eb) => [
+      eb.val(newId()).as('noteEventId'),
+      'standingBookmarks.messageId',
+    ])
+
+  const event = await (note === null
+    ? db()
+        .insertInto('bookmarkNoteClearings')
+        .columns(['id', 'messageId'])
+        .expression(bookmarkToNote)
+        .returning('createdAt')
+    : db()
+        .insertInto('bookmarkNoteChanges')
+        .columns(['id', 'messageId', 'note'])
+        .expression(bookmarkToNote.select((eb) => eb.val(note).as('note')))
+        .returning('createdAt')
+  ).executeTakeFirst()
+
+  if (!event) {
+    throw new InputError(
+      'That message is not bookmarked, so it has no note to change. Bookmark it with bookmarks_add, which takes a note too.',
+      ['messageId']
+    )
+  }
+
+  return {
+    bookmark: { messageId: message.id, note, recordedAt: event.createdAt },
+  }
+})
+
 const addBookmarkByLink = applySchema(
   addBookmarkByLinkSchema,
   bookmarksContextSchema
-)(async ({ messageLink, reasonId }, context) => {
+)(async ({ messageLink, note, reasonId }, context) => {
   const link = messageLink.match(discordMessageLinkPattern)
 
   if (!link) {
@@ -608,49 +700,44 @@ const addBookmarkByLink = applySchema(
 
   const reason = await requireAssignableReason(reasonId)
 
-  const standingBookmark = await readStandingBookmark(message.id)
-
-  if (standingBookmark) {
-    await db()
-      .insertInto('bookmarkReasonAssignments')
-      .values({ id: newId(), messageId: message.id, reasonId })
-      .execute()
-
-    return {
-      bookmark: {
-        messageId: message.id,
-        source: standingBookmark.source,
-        bookmarkedAt: standingBookmark.createdAt,
-        reasonId,
-        reasonName: reason.name,
-      },
-    }
-  }
-
-  const addition = await db()
+  const bookmark = await db()
     .transaction()
     .execute(async (trx) => {
-      const record = await trx
-        .insertInto('bookmarkAdditions')
-        .values({ id: newId(), messageId: message.id, source: 'mcp' })
-        .returning(['source', 'createdAt'])
-        .executeTakeFirstOrThrow()
-
       await trx
         .insertInto('bookmarkReasonAssignments')
         .values({ id: newId(), messageId: message.id, reasonId })
         .execute()
 
-      return record
+      const standing =
+        (await readStandingBookmark(message.id, trx)) ??
+        (await trx
+          .insertInto('bookmarkAdditions')
+          .values({ id: newId(), messageId: message.id, source: 'mcp' })
+          .returning((eb) => [
+            'source',
+            'createdAt',
+            eb.val<string | null>(null).as('note'),
+          ])
+          .executeTakeFirstOrThrow())
+
+      if (note === undefined) return standing
+
+      await trx
+        .insertInto('bookmarkNoteChanges')
+        .values({ id: newId(), messageId: message.id, note })
+        .execute()
+
+      return { ...standing, note }
     })
 
   return {
     bookmark: {
       messageId: message.id,
-      source: addition.source,
-      bookmarkedAt: addition.createdAt,
+      source: bookmark.source,
+      bookmarkedAt: bookmark.createdAt,
       reasonId,
       reasonName: reason.name,
+      note: bookmark.note,
     },
   }
 })
@@ -713,6 +800,7 @@ const listBookmarks = applySchema(
       'standingBookmarks.source',
       'latestReasonDetails.reasonId',
       'latestReasonDetails.name as reasonName',
+      standingNoteOf(eb.ref('messages.id')).as('note'),
       'activeSnoozes.until as snoozedUntil',
       eb
         .selectFrom('messageRevisionEmbeds')
@@ -879,6 +967,7 @@ export {
   listBookmarks,
   resolveBookmark,
   retireBookmarkReason,
+  setBookmarkNote,
   setBookmarkReason,
   snoozeBookmark,
 }

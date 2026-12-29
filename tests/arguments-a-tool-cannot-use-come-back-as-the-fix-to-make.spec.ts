@@ -42,6 +42,18 @@ test('arguments a tool cannot use come back as the fix to make', async () => {
     'Pass a `reasonId` from bookmark_reasons_list'
   )
 
+  const overlongNote = await session.callExpectingRefusal(
+    'bookmarks_set_note',
+    { messageId: messages.offsite.id, note: 'a'.repeat(501) }
+  )
+
+  assert.equal(overlongNote.errors.length, 1)
+  assert.deepEqual(overlongNote.errors[0].path, ['note'])
+  assert.equal(
+    overlongNote.errors[0].message,
+    'Write the note in up to 500 characters, or pass null to remove it'
+  )
+
   const snowflakeAsNumber = await session.callExpectingRefusal(
     'messages_fetch',
     { messageId: Number(messages.offsite.discordMessageId) }
